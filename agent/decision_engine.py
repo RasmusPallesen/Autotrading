@@ -200,6 +200,43 @@ class AIDecisionEngine:
         min_conf = getattr(_cfg.agent, "min_confidence", 0.55)
         self._system_prompt = _build_system_prompt(risk_config, min_confidence=min_conf)
         self._max_position_pct = risk_config.max_position_pct
+        # Optional callable symbol -> politician-activity dict (or None). Set by main.py
+        # so every decide() path gets the context without changing call sites.
+        self._politician_provider = None
+
+    def set_politician_provider(self, provider) -> None:
+        self._politician_provider = provider
+
+    def _politician_prompt_lines(self, symbol: str) -> list:
+        """Prompt lines describing recent (delayed) politician trades, or []."""
+        if not self._politician_provider:
+            return []
+        try:
+            a = self._politician_provider(symbol)
+        except Exception:
+            return []
+        if not a:
+            return []
+        parts = []
+        if a.get("buyers"):
+            who = ", ".join(a.get("buyer_names") or [])
+            parts.append(
+                f"{a['buyers']} politician(s) BOUGHT (~${a.get('buy_amount', 0):,} total"
+                + (f"; {who}" if who else "") + ")"
+            )
+        if a.get("sellers"):
+            parts.append(f"{a['sellers']} politician(s) SOLD (~${a.get('sell_amount', 0):,} total)")
+        if not parts:
+            return []
+        return [
+            "",
+            "=== POLITICIAN TRADES (STOCK Act disclosures, last 30 days) ===",
+            "; ".join(parts),
+            f"Latest disclosure: {a.get('last_disclosure', '?')}. Reporting lag up to "
+            f"{a.get('max_lag_days', 0)} days in this data (the law allows up to 45).",
+            "This is a SLOW, delayed signal — the move may already have happened. "
+            "Use it only as weak confirmation; never as the reason to buy on its own.",
+        ]
 
     def decide(
         self,
@@ -355,6 +392,9 @@ class AIDecisionEngine:
                     lines.append(f"  • {pt}")
             if risk_factors:
                 lines.append(f"Risk: {risk_factors[0]}")
+
+        # Politician trades (delayed, weak) — context only
+        lines += self._politician_prompt_lines(snapshot.symbol)
 
         lines.append("\nProvide your trade decision as JSON only.")
         return "\n".join(lines)

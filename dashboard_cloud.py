@@ -841,6 +841,28 @@ def load_news_signals() -> pd.DataFrame:
     return df
 
 
+def load_politician_trades() -> pd.DataFrame:
+    """Recent US politician trades (STOCK Act disclosures). Empty if the table doesn't exist yet."""
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat()
+    df = query("""
+        SELECT politician, chamber, ticker, side, amount_min, amount_max,
+               trade_date, disclosure_date, disclosure_est, weight
+        FROM politician_trades
+        WHERE disclosure_date >= ?
+        ORDER BY disclosure_date DESC, amount_min DESC
+        LIMIT 100
+    """, (cutoff,), silent=True)
+    if df.empty:
+        return df
+    trade = pd.to_datetime(df["trade_date"], errors="coerce")
+    disc = pd.to_datetime(df["disclosure_date"], errors="coerce")
+    df["lag_days"] = (disc - trade).dt.days
+    df["amount"] = df.apply(
+        lambda r: f"${int(r['amount_min']):,} – ${int(r['amount_max'] or r['amount_min']):,}", axis=1
+    )
+    return df
+
+
 def load_insider_signals() -> pd.DataFrame:
     df = query("""
         SELECT symbol, sentiment, conviction, recommended_action, summary, key_points, risk_factors, sources_used, ts
@@ -1333,6 +1355,7 @@ scanner    = load_scanner()
 iv_df      = load_iv_signals()
 insider_df = load_insider_signals()
 news_df    = load_news_signals()
+politician_df = load_politician_trades()
 
 # Pre-compute account values
 if account:
@@ -1848,6 +1871,31 @@ with tab_signals:
             _card_button(key, row['symbol'], is_open)
             if is_open:
                 _detail_panel(row.to_dict(), "research")
+
+    # ── Politician trades (STOCK Act) ───────────────────────────────
+    st.markdown('<div class="section-header">Politician Trades (STOCK Act)</div>', unsafe_allow_html=True)
+    st.caption(
+        "Disclosures are filed up to 45 days after the trade — a slow signal. "
+        "The trader only uses it as a small boost and as context; it never triggers a buy."
+    )
+    if politician_df.empty:
+        st.info("No politician trades loaded yet (the research agent fetches them every ~6 hours).")
+    else:
+        _pv = politician_df.copy()
+        _pv["side"] = _pv["side"].map({"buy": "BUY", "sell": "SELL"}).fillna(_pv["side"])
+        _pv["lag"] = _pv.apply(
+            lambda r: "n/a" if r["disclosure_est"] else (f"{int(r['lag_days'])} d" if pd.notna(r["lag_days"]) else "n/a"),
+            axis=1,
+        )
+        _pv = _pv.rename(columns={
+            "politician": "Politician", "chamber": "Chamber", "ticker": "Ticker",
+            "side": "Side", "amount": "Amount", "trade_date": "Traded",
+            "disclosure_date": "Disclosed", "lag": "Lag",
+        })
+        st.dataframe(
+            _pv[["Disclosed", "Politician", "Chamber", "Ticker", "Side", "Amount", "Traded", "Lag"]],
+            use_container_width=True, hide_index=True,
+        )
 
 
 # ── Refresh control ────────────────────────────────────────────────────────────

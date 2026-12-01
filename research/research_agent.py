@@ -38,6 +38,7 @@ from data.universe_scanner import UniverseScanner
 from data.intraday_monitor import IntradayMonitor, CORE_INTRADAY
 from data.momentum_monitor import MomentumMonitor
 from data.ipo_monitor import IpoMonitor
+from data.congress_monitor import CongressMonitor
 from data.news_scanner import NewsScanner
 
 logging.basicConfig(
@@ -190,7 +191,7 @@ def _get_symbol_detail(scanner, symbol: str) -> dict:
 
 # ── Main research cycle ────────────────────────────────────────────────────────
 
-def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monitor=None, iv_monitor=None, breakout_screener=None, alpaca_config=None, institutional_monitor=None, universe_scanner=None, intraday_monitor=None, momentum_monitor=None, ipo_monitor=None, universe_candidates=None, research_signals_map=None, hot_news_symbols=None):
+def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monitor=None, iv_monitor=None, breakout_screener=None, alpaca_config=None, institutional_monitor=None, universe_scanner=None, intraday_monitor=None, momentum_monitor=None, ipo_monitor=None, universe_candidates=None, research_signals_map=None, hot_news_symbols=None, congress_monitor=None):
     logger.info("=== Research cycle starting ===")
 
     base_symbols = config.watchlist.all_symbols
@@ -645,6 +646,15 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
         except Exception as e:
             logger.warning("IPO monitor error: %s", e)
 
+    # US politician trades (STOCK Act disclosures). Slow signal with up to 45 days'
+    # reporting lag: stored in its own table and used by the trader only as a small,
+    # capped boost + prompt context. No Claude call; self-throttled (CONGRESS_REFRESH_HOURS).
+    if congress_monitor:
+        try:
+            congress_monitor.refresh(store)
+        except Exception as e:
+            logger.warning("Congress monitor error: %s", e)
+
     all_items = (
         news_items + sec_items + reddit_items +
         scanner_items + insider_items + iv_items + fool_items +
@@ -814,6 +824,7 @@ def main():
     intraday_monitor      = IntradayMonitor()
     momentum_monitor      = MomentumMonitor()
     ipo_monitor           = IpoMonitor() if os.getenv("MASSIVE_API_KEY") else None
+    congress_monitor      = CongressMonitor()
     news_scanner          = NewsScanner()
     _universe_candidates  = []
     _last_universe_scan   = None
@@ -954,6 +965,7 @@ def main():
                     intraday_monitor=intraday_monitor,
                     momentum_monitor=momentum_monitor,
                     ipo_monitor=ipo_monitor,
+                    congress_monitor=congress_monitor,
                     universe_candidates=_universe_candidates,
                     research_signals_map=_research_signals_map,
                     hot_news_symbols=_hot_news_symbols,

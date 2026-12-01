@@ -39,7 +39,8 @@ logging.basicConfig(
     level=getattr(logging, config.agent.log_level, logging.INFO),
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
     handlers=[
-        logging.StreamHandler(open(sys.stdout.fileno(), mode='w', encoding='utf-8', buffering=1)),
+        # closefd=False: don't let this wrapper close the real stdout fd when it is collected
+        logging.StreamHandler(open(sys.stdout.fileno(), mode='w', encoding='utf-8', buffering=1, closefd=False)),
         logging.FileHandler("logs/agent.log", encoding="utf-8"),
     ],
 )
@@ -90,6 +91,43 @@ def _risk_atr(symbol: str, data_fetcher: AlpacaDataFetcher):
 def _in_reentry_cooldown(symbol: str) -> bool:
     ts = _recent_stopouts.get(symbol)
     return ts is not None and (time.time() - ts) < REENTRY_COOLDOWN
+
+
+# ── Politician (STOCK Act) boost ──────────────────────────────────────────────
+# Disclosures lag the trades by up to 45 days, so this is a SLOW signal: it only
+# nudges sweep admission (small, capped conviction bump) and adds context to the
+# AI prompt. It never triggers a trade, never feeds the hot path and never
+# changes risk sizing.
+POLITICIAN_BUMP_PER_BUYER = 0.05   # per weighted distinct buyer
+POLITICIAN_MAX_BUMP = 0.10
+POLITICIAN_MIN_BUYERS_FOR_DISCOVERY = 2   # symbols with NO other signal need >= 2 buyers
+POLITICIAN_MAX_DISCOVERIES = 5            # per sweep
+POLITICIAN_CACHE_SECONDS = 600
+_politician_cache: dict = {"ts": 0.0, "data": {}}
+
+
+def get_politician_activity_cached(research_store) -> dict:
+    """{ticker: activity} from the politician_trades table, cached for 10 minutes."""
+    now = time.time()
+    if now - _politician_cache["ts"] < POLITICIAN_CACHE_SECONDS:
+        return _politician_cache["data"]
+    data: dict = {}
+    try:
+        if research_store:
+            data = research_store.get_politician_activity(days=30) or {}
+    except Exception as e:
+        logger.debug("Politician activity unavailable: %s", e)
+    _politician_cache["ts"] = now
+    _politician_cache["data"] = data
+    return data
+
+
+def politician_bump(activity: dict, symbol: str) -> float:
+    """Capped conviction bump for admission only; 0 unless net buying by politicians."""
+    a = (activity or {}).get(symbol)
+    if not a or not a.get("net_buy"):
+        return 0.0
+    return min(POLITICIAN_MAX_BUMP, POLITICIAN_BUMP_PER_BUYER * float(a.get("weighted_buyers", 0.0)))
 
 # ── Dynamic stream subscriptions ─────────────────────────────────────────────
 # Symbols discovered by scanners that are not in the core watchlist.
@@ -427,11 +465,11 @@ def execute_opportunity_sell(
     # A news-sourced buy must not churn the portfolio unless it is exceptionally
     # high-conviction — news is the noisiest source and shouldn't force-liquidate
     # an existing holding on a routine signal.
-    if source == "news" and decision.confidence < 0.80:
+    if source in ("news", "politician") and decision.confidence < 0.80:
         logger.info(
-            "Opportunity sell skipped — news-sourced buy for %s (conf %.0f%%) "
+            "Opportunity sell skipped — %s-sourced buy for %s (conf %.0f%%) "
             "below 80%% may not displace a holding",
-            decision.symbol, decision.confidence * 100,
+            source, decision.symbol, decision.confidence * 100,
         )
         return positions, positions_map
 
@@ -559,6 +597,7 @@ def get_dynamic_symbols(
     positions_map: dict = None,
     min_conviction: float = RESEARCH_GATE_THRESHOLD,
     extended_universe: set = None,
+    politician_activity: dict = None,
 ) -> tuple:
     """
     Build the active trading symbol list from research signals.
@@ -571,8 +610,12 @@ def get_dynamic_symbols(
       handles discovery for those symbols based on real-time price/volume activity
     - extended_universe: dynamically-subscribed symbols (scanner discoveries fast-tracked
       to the stream); evaluated here when they have a conviction signal
+    - politician_activity: STOCK Act aggregates; adds a small capped conviction bump to
+      the ADMISSION gates only (never to risk or the hot path), and lets a few symbols
+      with NO other signal into the sweep when >= 2 politicians bought
     - Returns (active_symbols, discovered_symbols, research_signals_map)
     """
+    pol = politician_activity or {}
     research_signals = {}
     active_symbols = []
     discovered_symbols = []
@@ -597,7 +640,7 @@ def get_dynamic_symbols(
             active_symbols.append(symbol)
             logger.debug("[%s] Included (held position)", symbol)
         elif signal:
-            conviction = float(signal.get("conviction", 0))
+            conviction = float(signal.get("conviction", 0)) + politician_bump(pol, symbol)
             if conviction >= min_conviction:
                 active_symbols.append(symbol)
             else:
@@ -613,7 +656,7 @@ def get_dynamic_symbols(
                 continue
             signal = research_signals.get(symbol)
             if signal:
-                conviction = float(signal.get("conviction", 0))
+                conviction = float(signal.get("conviction", 0)) + politician_bump(pol, symbol)
                 if conviction >= min_conviction:
                     active_symbols.append(symbol)
                     if symbol not in full_universe:
@@ -623,7 +666,8 @@ def get_dynamic_symbols(
     # Add scanner/news discoveries not already in universe
     for symbol, signal in research_signals.items():
         if symbol not in full_universe:
-            conviction  = float(signal.get("conviction", 0))
+            raw_conviction = float(signal.get("conviction", 0))
+            conviction  = raw_conviction + politician_bump(pol, symbol)
             signal_type = signal.get("signal_type", "")
             summary     = signal.get("summary", "").lower()
 
@@ -655,7 +699,7 @@ def get_dynamic_symbols(
                         "intraday", "dip", "wave", "vwap", "capitulation",
                         "universe discovery", "sector sympathy",
                     ])
-                    or conviction >= 0.70
+                    or raw_conviction >= 0.70   # raw: the politician bump must not create a "scanner hit"
                 )
                 if conviction >= SCANNER_TRADE_THRESHOLD and is_scanner_hit:
                     active_symbols.append(symbol)
@@ -664,6 +708,32 @@ def get_dynamic_symbols(
                         "Scanner discovery added: %s (conviction=%.0f%%)",
                         symbol, conviction * 100,
                     )
+
+    # Politician-only discoveries: symbols with NO research signal at all that several
+    # politicians have net-bought recently. Capped per sweep; the AI and risk rules
+    # still decide — this only gets the symbol evaluated. A symbol that DOES have a
+    # signal is never overridden here (it was admitted or rejected on its own merits).
+    if pol:
+        added = 0
+        already = set(active_symbols) | held_symbols
+        for ticker, a in sorted(pol.items(), key=lambda kv: kv[1].get("weighted_buyers", 0), reverse=True):
+            if added >= POLITICIAN_MAX_DISCOVERIES:
+                break
+            if (
+                ticker in already
+                or ticker in full_universe
+                or ticker in research_signals
+                or not a.get("net_buy")
+                or a.get("buyers", 0) < POLITICIAN_MIN_BUYERS_FOR_DISCOVERY
+            ):
+                continue
+            active_symbols.append(ticker)
+            discovered_symbols.append(ticker)
+            added += 1
+            logger.info(
+                "Politician discovery added: %s (%d buyers, ~$%s, last disclosed %s)",
+                ticker, a["buyers"], f"{a.get('buy_amount', 0):,}", a.get("last_disclosure"),
+            )
 
     # Deduplicate while preserving order
     active_symbols = list(dict.fromkeys(active_symbols))
@@ -725,6 +795,7 @@ def run_loop(
     # In fast retry mode, only evaluate the blocked HIGH urgency symbols
     # to minimise API cost and latency on the retry tick.
     full_universe = config.watchlist.all_symbols
+    pol_activity = get_politician_activity_cached(research_store)
     if fast_retry_symbols:
         logger.info("Fast retry mode: evaluating only %s", fast_retry_symbols)
         all_symbols = fast_retry_symbols
@@ -741,6 +812,7 @@ def run_loop(
             positions_map=positions_map,
             min_conviction=RESEARCH_GATE_THRESHOLD,
             extended_universe=_dynamic_stream_symbols,
+            politician_activity=pol_activity,
         )
         # Outside regular market hours: drop scanner/news discoveries from the
         # sweep — they've already been evaluated once by _drain_news_signals()
@@ -960,6 +1032,7 @@ def run_loop(
         _sig = research_signals.get(decision.symbol, {})
         _src = (
             "news" if _sig.get("signal_type") == "NEWS_SENTIMENT"
+            else "politician" if (is_discovery and not _sig and decision.symbol in pol_activity)
             else "scanner" if is_discovery
             else "watchlist"
         )
@@ -1910,6 +1983,9 @@ def main():
     executor        = AlpacaExecutor(config.alpaca)
     risk            = RiskManager(config.risk)
     research_store  = ResearchStore()
+    ai_engine.set_politician_provider(
+        lambda sym: get_politician_activity_cached(research_store).get(sym)
+    )
 
     # Live bar stream (WebSocket) — pre-populates bar buffers so the trading
     # loop can read fresh data without REST calls, and fires hot-path evals.
