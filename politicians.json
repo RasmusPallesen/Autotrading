@@ -1,0 +1,11 @@
+{
+  "_comment": "Vægte for politikere i STOCK Act-indberetninger. Standardvægt gælder alle, der ikke er nævnt. Navne matches uden forskel på store/små bogstaver. Eksemplerne er blot udgangspunkt - ret frit. Vægten påvirker kun, hvor meget en køber tæller i den lille, cappede boost (+0.05 pr. vægtet køber, maks +0.10); den udløser aldrig handler.",
+  "default_weight": 1.0,
+  "weights": {
+    "Nancy Pelosi": 1.5,
+    "Mitch McConnell": 1.25,
+    "Chuck Schumer": 1.25,
+    "Mike Johnson": 1.25,
+    "Hakeem Jeffries": 1.25
+  }
+}

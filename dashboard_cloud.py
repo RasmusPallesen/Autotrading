@@ -692,7 +692,11 @@ def load_api_costs_totals() -> pd.DataFrame:
 
 
 def load_api_costs_recent(days: int = 7) -> dict:
-    """Returns summary dict for the last N days (scalar values for KPIs)."""
+    """
+    Summary dict for the last N days (scalar values for KPIs). Paid API calls
+    only: subscription calls (model 'sub:...') are excluded so the cache-hit
+    rate keeps describing Anthropic prompt caching, not CLI overhead tokens.
+    """
     df = query("""
         SELECT
             SUM(cost_usd)              AS cost,
@@ -701,12 +705,38 @@ def load_api_costs_recent(days: int = 7) -> dict:
             SUM(cache_read_tokens)     AS cr,
             COUNT(*)                   AS calls
         FROM api_usage
-        WHERE ts >= NOW() - INTERVAL '7 days'
-    """, silent=True)
+        WHERE ts >= NOW() - (? * INTERVAL '1 day')
+          AND model NOT LIKE 'sub:%%'
+    """, (int(days),), silent=True)
     if df.empty:
         return {"cost": 0.0, "inp": 0, "cw": 0, "cr": 0, "calls": 0}
     row = df.iloc[0]
     return {k: (row[k] or 0) for k in ("cost", "inp", "cw", "cr", "calls")}
+
+
+def load_llm_backend_split(days: int = 7) -> pd.DataFrame:
+    """Per agent: calls served by the subscription CLI vs the paid API (last N days)."""
+    df = query("""
+        SELECT
+            agent,
+            SUM(CASE WHEN model LIKE 'sub:%%' THEN 1 ELSE 0 END) AS sub_calls,
+            SUM(CASE WHEN model LIKE 'sub:%%' THEN 0 ELSE 1 END) AS api_calls,
+            SUM(CASE WHEN model LIKE 'sub:%%'
+                     THEN input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens
+                     ELSE 0 END)                                 AS sub_tokens,
+            SUM(cost_usd)                                        AS api_cost
+        FROM api_usage
+        WHERE ts >= NOW() - (? * INTERVAL '1 day')
+        GROUP BY agent
+        ORDER BY agent
+    """, (int(days),), silent=True)
+    if df.empty:
+        return df
+    for c in ("sub_calls", "api_calls", "sub_tokens"):
+        df[c] = df[c].fillna(0).astype(int)
+    total = df["sub_calls"] + df["api_calls"]
+    df["sub_share"] = (df["sub_calls"] / total.where(total > 0, 1) * 100).round(0).astype(int)
+    return df
 
 
 def load_api_cost_today() -> float:
@@ -838,6 +868,28 @@ def load_news_signals() -> pd.DataFrame:
         return df
     df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_localize(None).dt.tz_localize("Europe/Copenhagen", ambiguous="infer", nonexistent="shift_forward")
     df["conviction_pct"] = (df["conviction"] * 100).round(0).astype(int)
+    return df
+
+
+def load_politician_trades() -> pd.DataFrame:
+    """Recent US politician trades (STOCK Act disclosures). Empty if the table doesn't exist yet."""
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=30)).isoformat()
+    df = query("""
+        SELECT politician, chamber, ticker, side, amount_min, amount_max,
+               trade_date, disclosure_date, disclosure_est, weight
+        FROM politician_trades
+        WHERE disclosure_date >= ?
+        ORDER BY disclosure_date DESC, amount_min DESC
+        LIMIT 100
+    """, (cutoff,), silent=True)
+    if df.empty:
+        return df
+    trade = pd.to_datetime(df["trade_date"], errors="coerce")
+    disc = pd.to_datetime(df["disclosure_date"], errors="coerce")
+    df["lag_days"] = (disc - trade).dt.days
+    df["amount"] = df.apply(
+        lambda r: f"${int(r['amount_min']):,} – ${int(r['amount_max'] or r['amount_min']):,}", axis=1
+    )
     return df
 
 
@@ -1333,6 +1385,7 @@ scanner    = load_scanner()
 iv_df      = load_iv_signals()
 insider_df = load_insider_signals()
 news_df    = load_news_signals()
+politician_df = load_politician_trades()
 
 # Pre-compute account values
 if account:
@@ -1849,6 +1902,31 @@ with tab_signals:
             if is_open:
                 _detail_panel(row.to_dict(), "research")
 
+    # ── Politician trades (STOCK Act) ───────────────────────────────
+    st.markdown('<div class="section-header">Politician Trades (STOCK Act)</div>', unsafe_allow_html=True)
+    st.caption(
+        "Disclosures are filed up to 45 days after the trade — a slow signal. "
+        "The trader only uses it as a small boost and as context; it never triggers a buy."
+    )
+    if politician_df.empty:
+        st.info("No politician trades loaded yet (the research agent fetches them every ~6 hours).")
+    else:
+        _pv = politician_df.copy()
+        _pv["side"] = _pv["side"].map({"buy": "BUY", "sell": "SELL"}).fillna(_pv["side"])
+        _pv["lag"] = _pv.apply(
+            lambda r: "n/a" if r["disclosure_est"] else (f"{int(r['lag_days'])} d" if pd.notna(r["lag_days"]) else "n/a"),
+            axis=1,
+        )
+        _pv = _pv.rename(columns={
+            "politician": "Politician", "chamber": "Chamber", "ticker": "Ticker",
+            "side": "Side", "amount": "Amount", "trade_date": "Traded",
+            "disclosure_date": "Disclosed", "lag": "Lag",
+        })
+        st.dataframe(
+            _pv[["Disclosed", "Politician", "Chamber", "Ticker", "Side", "Amount", "Traded", "Lag"]],
+            use_container_width=True, hide_index=True,
+        )
+
 
 # ── Refresh control ────────────────────────────────────────────────────────────
 _, conn = get_conn()
@@ -1906,12 +1984,30 @@ with tab_costs:
         </div>
     </div>""", unsafe_allow_html=True)
 
+    # Subscription (Claude Code CLI) vs paid API — per agent, last 7 days
+    split_df = load_llm_backend_split(7)
+    if not split_df.empty and int(split_df["sub_calls"].sum()) > 0:
+        st.markdown('<div class="section-header">Subscription vs API (7 days)</div>', unsafe_allow_html=True)
+        st.caption(
+            "Subscription calls cost $0 per token but count against your plan's usage limit. "
+            "API calls here are fallbacks (or agents not yet switched to the subscription)."
+        )
+        _sv = split_df.rename(columns={
+            "agent": "Agent", "sub_calls": "Subscription calls", "api_calls": "API calls",
+            "sub_share": "Subscription %", "sub_tokens": "Subscription tokens", "api_cost": "API cost ($)",
+        })
+        _sv["API cost ($)"] = _sv["API cost ($)"].astype(float).round(4)
+        st.dataframe(
+            _sv[["Agent", "Subscription calls", "API calls", "Subscription %", "Subscription tokens", "API cost ($)"]],
+            use_container_width=True, hide_index=True,
+        )
+
     if daily_df.empty:
         st.info("No API usage data yet — data appears here after the first trading cycle.")
     else:
         # Daily stacked bar chart
         fig_daily = go.Figure()
-        colours = {"trading": "#3b82f6", "research": "#22c55e"}
+        colours = {"trading": "#3b82f6", "research": "#22c55e", "news_agent": "#f59e0b"}
         for agent_name, colour in colours.items():
             sub = daily_df[daily_df["agent"] == agent_name].sort_values("day")
             if not sub.empty:

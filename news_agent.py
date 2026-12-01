@@ -28,12 +28,12 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-import anthropic
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from data.news_scanner import _score_text
+from llm import LLMClient
 from storage.research_store import ResearchStore
 from storage.trade_store import TradeStore
 
@@ -240,13 +240,13 @@ def _get_market_context(data_fetcher, symbol: str) -> tuple[float | None, float 
 # ── Claude sentiment call ─────────────────────────────────────────────────────
 
 def _analyse_article(
-    client: anthropic.Anthropic,
+    llm: LLMClient,
     headline: str,
     summary: str,
     symbols: list,
     source: str,
     published_at: str,
-    trade_store: TradeStore,
+    trade_store: TradeStore,   # kept for call-site compatibility; usage is logged by the LLM client
     full_body: str | None = None,
     current_price: float | None = None,
     pct_5d: float | None = None,
@@ -272,28 +272,14 @@ def _analyse_article(
 
     user_msg = "\n".join(parts)
 
+    raw = ""
     try:
-        response = client.messages.create(
-            model=model,
-            max_tokens=MAX_TOKENS,
-            system=[{
-                "type": "text",
-                "text": SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }],
-            messages=[{"role": "user", "content": user_msg}],
-        )
-        raw = response.content[0].text.strip()
+        # Backend (API / subscription CLI / hybrid) comes from LLM_BACKEND*.
+        # Token usage is logged inside the client, before parsing.
+        res = llm.complete(SYSTEM_PROMPT, user_msg, model=model, max_tokens=MAX_TOKENS)
+        raw = res.text
         clean = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        result = json.loads(clean)
-
-        if trade_store:
-            try:
-                trade_store.log_api_usage("news_agent", model, response.usage)
-            except Exception:
-                pass
-
-        return result
+        return json.loads(clean)
     except json.JSONDecodeError:
         logger.warning("[NEWS] Claude returned non-JSON: %s", raw[:120])
         return None
@@ -305,7 +291,7 @@ def _analyse_article(
 # ── News callback ─────────────────────────────────────────────────────────────
 
 def _make_news_handler(
-    client: anthropic.Anthropic,
+    llm: LLMClient,
     research_store: ResearchStore,
     trade_store: TradeStore,
     seen_ids: set,
@@ -385,7 +371,7 @@ def _make_news_handler(
                 result = await asyncio.get_event_loop().run_in_executor(
                     None,
                     lambda s=sym, p=price, r=pct_5d: _analyse_article(
-                        client, headline, summary, [s], source, pub_str, trade_store,
+                        llm, headline, summary, [s], source, pub_str, trade_store,
                         full_body=body,
                         current_price=p,
                         pct_5d=r,
@@ -452,8 +438,10 @@ def main() -> None:
     if not alpaca_key or not alpaca_secret:
         logger.error("ALPACA_API_KEY and ALPACA_SECRET_KEY are required")
         sys.exit(1)
-    if not anthropic_key:
-        logger.error("ANTHROPIC_API_KEY is required")
+    from llm import resolve_backend
+    if resolve_backend("news_agent") != "cli" and not anthropic_key:
+        # api needs the key; hybrid needs it for the fallback. Only pure-subscription mode can run without.
+        logger.error("ANTHROPIC_API_KEY is required (unless LLM_BACKEND_NEWS_AGENT=cli)")
         sys.exit(1)
 
     logger.info("News Sentiment Agent starting")
@@ -464,9 +452,11 @@ def main() -> None:
     logger.info("  Article fetch:        enabled (timeout=%ds)", ARTICLE_FETCH_TIMEOUT)
     logger.info("  Subscription:         * (all US market news, 24/7)")
 
-    client         = anthropic.Anthropic(api_key=anthropic_key)
     research_store = ResearchStore()
     trade_store    = TradeStore()
+    llm            = LLMClient(
+        "news_agent", api_key=anthropic_key, default_model=MODEL, trade_store=trade_store,
+    )
     seen_ids: set  = set()
 
     # Market context fetcher — provides current price + 5-day return per ticker
@@ -490,7 +480,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _shutdown)
 
     handler = _make_news_handler(
-        client, research_store, trade_store, seen_ids,
+        llm, research_store, trade_store, seen_ids,
         data_fetcher=data_fetcher,
     )
 

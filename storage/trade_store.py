@@ -181,24 +181,41 @@ class TradeStore:
                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)"""
         self._execute(sql, params)
 
+    # USD per token. Haiku 4.5: $1 in / $5 out; Sonnet: $3 in / $15 out;
+    # cache write = 1.25x input, cache read = 0.1x input.
     _PRICING = {
         "claude-haiku-4-5-20251001": {
-            "input":       0.80 / 1_000_000,
-            "output":      4.00 / 1_000_000,
-            "cache_write": 1.00 / 1_000_000,
-            "cache_read":  0.08 / 1_000_000,
+            "input":       1.00 / 1_000_000,
+            "output":      5.00 / 1_000_000,
+            "cache_write": 1.25 / 1_000_000,
+            "cache_read":  0.10 / 1_000_000,
+        },
+        "claude-sonnet-4-6": {
+            "input":       3.00 / 1_000_000,
+            "output":     15.00 / 1_000_000,
+            "cache_write": 3.75 / 1_000_000,
+            "cache_read":  0.30 / 1_000_000,
         },
         # Add new models here as needed
     }
 
     def log_api_usage(self, agent: str, model: str, usage) -> None:
-        """Log token usage from an Anthropic API response.usage object."""
+        """
+        Log token usage from an Anthropic API response.usage object (or an
+        equivalent object for subscription/CLI calls).
+
+        Subscription calls arrive with model "sub:<model>": tokens are kept for
+        volume tracking but cost_usd is 0 — there is no per-token charge.
+        """
+        is_sub = model.startswith("sub:")
         p = self._PRICING.get(model, self._PRICING["claude-haiku-4-5-20251001"])
         inp = getattr(usage, "input_tokens", 0) or 0
         out = getattr(usage, "output_tokens", 0) or 0
         cw  = getattr(usage, "cache_creation_input_tokens", 0) or 0
         cr  = getattr(usage, "cache_read_input_tokens", 0) or 0
-        cost = inp * p["input"] + out * p["output"] + cw * p["cache_write"] + cr * p["cache_read"]
+        cost = 0.0 if is_sub else (
+            inp * p["input"] + out * p["output"] + cw * p["cache_write"] + cr * p["cache_read"]
+        )
         self._execute(
             "INSERT INTO api_usage (agent, model, input_tokens, output_tokens, "
             "cache_creation_tokens, cache_read_tokens, cost_usd) "

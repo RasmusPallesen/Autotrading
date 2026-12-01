@@ -36,6 +36,7 @@ class ResearchStore:
         self._has_signal_type = self._check_signal_type_column()
         self._ensure_catalyst_column()
         self._has_catalyst_type = self._column_exists("catalyst_type")
+        self._has_politician_table = self._create_politician_table()
 
     def _setup_postgres(self):
         import psycopg2
@@ -260,6 +261,153 @@ class ResearchStore:
             "ORDER BY conviction DESC"
         )
         return self._fetchall(sql, (since_iso, now))
+
+    # ── Politician (STOCK Act) trades ─────────────────────────────────────────
+    # Kept in their own table on purpose: write_signal() deletes every other
+    # signal for a symbol, so storing these as research_signals would overwrite
+    # news/fundamental signals. This data is a slow, supplementary signal only.
+
+    def _table_exists(self, table: str) -> bool:
+        try:
+            if self._backend == "postgres":
+                with self.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT 1 FROM information_schema.tables WHERE table_name = %s",
+                        (table,),
+                    )
+                    return cur.fetchone() is not None
+            cur = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            )
+            return cur.fetchone() is not None
+        except Exception as e:
+            logger.warning("ResearchStore: could not check table %s: %s", table, e)
+            return False
+
+    def _create_politician_table(self) -> bool:
+        """Create politician_trades if possible. Returns whether the table exists."""
+        serial = "SERIAL" if self._backend == "postgres" else "INTEGER"
+        self._execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS politician_trades (
+                id {serial} PRIMARY KEY,
+                ingested_at TEXT NOT NULL,
+                politician TEXT NOT NULL,
+                chamber TEXT,
+                ticker TEXT NOT NULL,
+                side TEXT NOT NULL,
+                amount_min INTEGER NOT NULL,
+                amount_max INTEGER,
+                trade_date TEXT NOT NULL,
+                disclosure_date TEXT NOT NULL,
+                disclosure_est INTEGER DEFAULT 0,
+                weight REAL DEFAULT 1.0,
+                source TEXT
+            )
+            """,
+            (),
+        )
+        self._execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_politician_trades "
+            "ON politician_trades (politician, ticker, trade_date, side, amount_min)",
+            (),
+        )
+        return self._table_exists("politician_trades")
+
+    def write_politician_trades(self, trades: List[dict]) -> int:
+        """
+        Store politician trades (dicts from CongressTrade.to_dict()), skipping
+        duplicates. Also prunes rows disclosed more than 90 days ago.
+        Returns the number of NEW rows actually inserted.
+        """
+        if not self._has_politician_table or not trades:
+            return 0
+        count_sql = "SELECT COUNT(*) AS n FROM politician_trades"
+        before_rows = self._fetchall(count_sql, ())
+        before = int(before_rows[0]["n"]) if before_rows else 0
+
+        now = datetime.now(timezone.utc).isoformat()
+        sql = (
+            "INSERT INTO politician_trades "
+            "(ingested_at, politician, chamber, ticker, side, amount_min, amount_max, "
+            " trade_date, disclosure_date, disclosure_est, weight, source) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING"
+        )
+        for t in trades:
+            self._execute(sql, (
+                now, t["politician"], t.get("chamber"), t["ticker"], t["side"],
+                int(t["amount_min"]), int(t.get("amount_max") or t["amount_min"]),
+                t["trade_date"], t["disclosure_date"],
+                1 if t.get("disclosure_est") else 0,
+                float(t.get("weight", 1.0)), t.get("source", ""),
+            ))
+
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
+        self._execute("DELETE FROM politician_trades WHERE disclosure_date < %s", (cutoff,))
+
+        after_rows = self._fetchall(count_sql, ())
+        after = int(after_rows[0]["n"]) if after_rows else before
+        return max(0, after - before)
+
+    def get_politician_activity(self, days: int = 30) -> dict:
+        """
+        Aggregate trades disclosed in the last `days` days, per ticker:
+            {ticker: {"buyers", "sellers", "weighted_buyers", "buy_amount",
+                      "sell_amount", "last_disclosure", "max_lag_days",
+                      "buyer_names", "net_buy"}}
+        Amounts use the midpoint of each disclosed range. Returns {} if the
+        table is unavailable.
+        """
+        if not self._has_politician_table:
+            return {}
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+        rows = self._fetchall(
+            "SELECT politician, ticker, side, amount_min, amount_max, trade_date, "
+            "disclosure_date, disclosure_est, weight "
+            "FROM politician_trades WHERE disclosure_date >= %s",
+            (cutoff,),
+        )
+        acc: dict = {}
+        for r in rows:
+            a = acc.setdefault(r["ticker"], {
+                "_buyers": {}, "_sellers": set(), "buy_amount": 0, "sell_amount": 0,
+                "last_disclosure": "", "max_lag_days": 0,
+            })
+            mid = ((r.get("amount_min") or 0) + (r.get("amount_max") or r.get("amount_min") or 0)) / 2
+            if r["side"] == "buy":
+                a["_buyers"][r["politician"]] = max(
+                    a["_buyers"].get(r["politician"], 0.0), float(r.get("weight") or 1.0)
+                )
+                a["buy_amount"] += mid
+            else:
+                a["_sellers"].add(r["politician"])
+                a["sell_amount"] += mid
+            a["last_disclosure"] = max(a["last_disclosure"], r["disclosure_date"])
+            if not r.get("disclosure_est"):
+                try:
+                    lag = (
+                        datetime.fromisoformat(r["disclosure_date"]).date()
+                        - datetime.fromisoformat(r["trade_date"]).date()
+                    ).days
+                    a["max_lag_days"] = max(a["max_lag_days"], lag)
+                except Exception:
+                    pass
+
+        out = {}
+        for ticker, a in acc.items():
+            buyers = a["_buyers"]
+            out[ticker] = {
+                "buyers": len(buyers),
+                "sellers": len(a["_sellers"]),
+                "weighted_buyers": round(sum(buyers.values()), 3),
+                "buy_amount": int(a["buy_amount"]),
+                "sell_amount": int(a["sell_amount"]),
+                "last_disclosure": a["last_disclosure"],
+                "max_lag_days": a["max_lag_days"],
+                "buyer_names": sorted(buyers)[:5],
+                "net_buy": len(buyers) > len(a["_sellers"]),
+            }
+        return out
 
     def _reconnect(self):
         try:
