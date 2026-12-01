@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
-import anthropic
+from llm import LLMClient
 
 logger = logging.getLogger(__name__)
 
@@ -225,9 +225,12 @@ class ResearchReport:
 class ResearchAnalyst:
 
     def __init__(self, config, trade_store=None):
-        self.client = anthropic.Anthropic(api_key=config.api_key)
         self.model = config.model
         self._trade_store = trade_store
+        self.llm = LLMClient(
+            "research", api_key=config.api_key, default_model=config.model,
+            trade_store=trade_store,
+        )
 
     def analyse(self, symbol: str, items, force_fresh: bool = False) -> ResearchReport:
         global _CACHE, _CACHE_LOADED
@@ -308,18 +311,10 @@ class ResearchAnalyst:
         user_prompt = "\n".join(context_lines) + "\nProvide your research report as JSON only."
 
         try:
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=1200,
-                system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-                messages=[{"role": "user", "content": user_prompt}],
-            )
-            raw = response.content[0].text.strip()
-            if self._trade_store:
-                try:
-                    self._trade_store.log_api_usage("research", self.model, response.usage)
-                except Exception:
-                    pass
+            # Backend (API / subscription CLI / hybrid) comes from LLM_BACKEND*;
+            # usage is logged inside the client, before parsing.
+            res = self.llm.complete(SYSTEM_PROMPT, user_prompt, model=self.model, max_tokens=1200)
+            raw = res.text
             clean = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
             data = json.loads(clean)
 

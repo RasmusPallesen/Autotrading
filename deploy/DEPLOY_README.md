@@ -81,6 +81,62 @@ Or trigger it remotely via ntfy: `restart research`
 
 ---
 
+## Optional: Claude through your subscription instead of the paid API
+
+All Claude calls (trading decisions, research, news) go through one client
+(`llm/client.py`). By default it uses the API exactly as before. You can switch
+each agent to use the `claude` command-line tool on this VM, which runs on your
+Claude subscription (no per-token charge).
+
+**Backends** (`LLM_BACKEND`, or per agent `LLM_BACKEND_TRADING`, `LLM_BACKEND_RESEARCH`, `LLM_BACKEND_NEWS_AGENT`):
+- `api` — the paid API (default, unchanged behaviour)
+- `hybrid` — subscription first; **on any failure it falls back to the API**, so a usage limit never leaves the agents blind (recommended)
+- `cli` — subscription only, no fallback (agents get no answer while the plan is rate limited)
+
+**One-time prerequisites on the VM** (as the `trader` user — the CLI login is per user):
+```bash
+sudo -u trader -i            # become trader
+claude                       # then type /login and follow the prompts, then /exit
+claude -p "reply with only OK" --output-format json --tools ""   # must print JSON with "result":"OK"
+which claude                 # services have a minimal PATH: if this is not /usr/local/bin or ~/.local/bin,
+                             # set LLM_CLI_PATH=<that path> in .env_trading (node must also be installed)
+```
+
+**Roll out gradually** — add to `/home/trader/.env_trading` (same `KEY=value` style as the rest of the file), restart, watch:
+```bash
+LLM_BACKEND_RESEARCH=hybrid            # 1st: research (slow, cached)
+sudo systemctl restart trading-research
+journalctl -u trading-research -f | grep -i "LLM"
+```
+Check the dashboard **Costs → Subscription vs API** table after a day (subscription share, API fallbacks, tokens). Then move
+`LLM_BACKEND_TRADING=hybrid`, and the news agent **last** (it makes the most calls, 24/7).
+
+**How it behaves**
+- A rate limit, login problem or timeout pauses the CLI for 5–30 min (shared by all agents through `~/.llm_cwd/cli_cooldown.json`; delete the file to reset) and calls go to the API meanwhile.
+- `ANTHROPIC_API_KEY` is deliberately removed from the CLI's environment: if the key were present the CLI would use it and bill the API instead of your plan. `--bare` is never used for the same reason.
+- Each CLI call carries roughly 1,000+ tokens of Claude Code overhead that count toward your plan's usage limit, so measure the volume before moving everything. Count calls per agent today with
+  `SELECT agent, date(ts), count(*) FROM api_usage GROUP BY 1,2 ORDER BY 2 DESC;`
+- Check Anthropic's current terms for automated use of a subscription before relying on it long term.
+- Tuning (optional): `LLM_CLI_TIMEOUT` (90 s), `LLM_CLI_CONCURRENCY` (2; each process uses ~230 MB), `LLM_CLI_COOLDOWN` (1800 s), `LLM_CLI_CWD`.
+- Without a key, only `LLM_BACKEND_*=cli` can start; `api` and `hybrid` need `ANTHROPIC_API_KEY` (hybrid for the fallback).
+
+---
+
+## Optional: US politician trades (STOCK Act)
+
+The research agent fetches congressional trade disclosures every ~6 hours into its own table and the dashboard
+shows them under **Signals → Politician Trades**. Disclosures arrive up to 45 days after the trade, so this is a
+slow signal: the trader only uses it as a small capped boost (+0.05 per net-buying politician, max +0.10, for sweep
+admission) and as context in the AI prompt. It never triggers a trade.
+
+- Edit `politicians.json` to set how much each politician counts (default weight 1.0).
+- Feeds: set `CONGRESS_HOUSE_URL` / `CONGRESS_SENATE_URL` to a JSON list of transactions. **The built-in defaults (the old
+  community "Stock Watcher" S3 buckets) now answer `AccessDenied`**, so you must point these at a working source,
+  otherwise no data is stored (the agent just logs a warning).
+- Test a source without writing anything: `cd /home/trader/autotrading && sudo -u trader .venv/bin/python -m data.congress_monitor` (prints what the feeds return).
+
+---
+
 ## Optional: dashboard on your own domain (e.g. dashboard.hookup.dk)
 
 Streamlit Community Cloud cannot serve a custom domain, so the dashboard can

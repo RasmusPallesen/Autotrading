@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import List, Literal, Optional
 
-import anthropic
+from llm import LLMClient, LLMError
 
 from signals.technical import SignalSnapshot
 
@@ -188,7 +188,10 @@ class AIDecisionEngine:
     """Uses Claude to make trade decisions based on technical signal snapshots."""
 
     def __init__(self, config, risk_config=None, trade_store=None):
-        self.client = anthropic.Anthropic(api_key=config.api_key)
+        self.llm = LLMClient(
+            "trading", api_key=config.api_key, default_model=config.model,
+            trade_store=trade_store,
+        )
         self.model = config.model
         self.max_tokens = config.max_tokens
         self._trade_store = trade_store
@@ -251,19 +254,13 @@ class AIDecisionEngine:
         user_prompt = self._build_prompt(snapshot, portfolio_context, existing_position, research_signal, massive_indicator, earnings_event)
 
         try:
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                system=[{"type": "text", "text": self._system_prompt, "cache_control": {"type": "ephemeral"}}],
-                messages=[{"role": "user", "content": user_prompt}],
+            # Backend (API / subscription CLI / hybrid) is chosen by LLM_BACKEND*;
+            # usage is logged inside the client.
+            result = self.llm.complete(
+                self._system_prompt, user_prompt,
+                model=self.model, max_tokens=self.max_tokens,
             )
-            raw = response.content[0].text.strip()
-            if self._trade_store:
-                try:
-                    self._trade_store.log_api_usage("trading", self.model, response.usage)
-                except Exception:
-                    pass
-            decision = self._parse_response(raw, snapshot.symbol)
+            decision = self._parse_response(result.text, snapshot.symbol)
 
             # Apply sector bias boost for preferred sectors
             if decision.sector in PREFERRED_SECTORS and decision.action != "HOLD":
@@ -277,8 +274,8 @@ class AIDecisionEngine:
 
             return decision
 
-        except anthropic.APIError as e:
-            logger.error("Anthropic API error for %s: %s", snapshot.symbol, e)
+        except LLMError as e:
+            logger.error("LLM error for %s: %s", snapshot.symbol, e)
             return TradeDecision.hold(snapshot.symbol, f"API error: {e}")
         except Exception as e:
             logger.error("Unexpected error for %s: %s", snapshot.symbol, e)

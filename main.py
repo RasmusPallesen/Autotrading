@@ -581,7 +581,10 @@ def validate_config():
         missing.append("ALPACA_API_KEY")
     if not config.alpaca.secret_key:
         missing.append("ALPACA_SECRET_KEY")
-    if not config.anthropic.api_key:
+    # The API key is needed for `api` and as the fallback in `hybrid`; only a pure
+    # subscription (`cli`) setup can run without it.
+    from llm import resolve_backend
+    if not config.anthropic.api_key and resolve_backend("trading") != "cli":
         missing.append("ANTHROPIC_API_KEY")
     if missing:
         logger.critical("Missing environment variables: %s", ", ".join(missing))

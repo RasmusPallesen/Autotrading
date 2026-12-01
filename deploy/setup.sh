@@ -82,6 +82,17 @@ export ALPACA_PAPER="true"
 
 export ANTHROPIC_API_KEY=""
 
+# Claude via your subscription instead of the paid API (see deploy/DEPLOY_README.md).
+# Default is "api" (pay per token). "hybrid" = subscription first, API as fallback.
+# Per agent: LLM_BACKEND_TRADING / LLM_BACKEND_RESEARCH / LLM_BACKEND_NEWS_AGENT
+# export LLM_BACKEND="hybrid"
+# export LLM_CLI_PATH=""        # full path to `claude` if systemd cannot find it
+
+# US politician trades (STOCK Act). The default community feeds may be offline;
+# point these at a working JSON source (see DEPLOY_README.md).
+# export CONGRESS_HOUSE_URL=""
+# export CONGRESS_SENATE_URL=""
+
 export DATABASE_URL=""
 
 export NTFY_TOPIC=""
