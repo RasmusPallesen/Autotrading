@@ -81,6 +81,30 @@ Or trigger it remotely via ntfy: `restart research`
 
 ---
 
+## Optional: dashboard on your own domain (e.g. dashboard.hookup.dk)
+
+Streamlit Community Cloud cannot serve a custom domain, so the dashboard can
+instead run on this VM behind Caddy (automatic HTTPS, password-protected).
+
+1. At your domain registrar, create an **A record**: `dashboard.hookup.dk` → the VM's public IPv4.
+2. As root on the VM:
+   ```bash
+   bash /home/trader/autotrading/deploy/install_dashboard.sh \
+        --domain dashboard.hookup.dk --user admin --live   # or --paper
+   ```
+   `--live`/`--paper` is **required**: the dashboard's "close position" button trades
+   that Alpaca account. You are asked for a password (min. 12 characters).
+3. Verify: `curl -sI https://dashboard.hookup.dk | head -1` → `401` without login, `200` with.
+
+Notes:
+- Streamlit listens on `127.0.0.1:8501` only; the firewall opens just ports 80/443.
+- The Streamlit Cloud app keeps working until you retire it — switch over once the new URL works.
+- `update.sh` keeps the dashboard's own venv (`.venv-dash`, pinned in `requirements-dashboard.txt`) up to date and restarts it with `--restart`.
+- The script refuses to overwrite a Caddyfile it did not create.
+- Re-run the script to change the password or switch `--live`/`--paper`.
+
+---
+
 ## Cost breakdown
 
 | Service | Monthly cost |
@@ -96,7 +120,7 @@ Or trigger it remotely via ntfy: `restart research`
 
 ## Security notes
 
-- The VM runs a firewall allowing SSH only
+- The VM runs a firewall allowing SSH only (plus ports 80/443 if you install the self-hosted dashboard)
 - The `.env_trading` file is chmod 600 (readable only by trader user)
 - The `trader` user has no sudo access by default
 - Live trading service does NOT auto-restart (requires manual start for safety)

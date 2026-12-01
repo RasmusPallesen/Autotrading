@@ -18,10 +18,16 @@ sudo -u trader git pull
 echo "Updating dependencies..."
 sudo -u trader .venv/bin/pip install -r requirements-agent.txt -q
 
+# Self-hosted dashboard (deploy/install_dashboard.sh) has its own pinned venv
+if [ -x ".venv-dash/bin/pip" ]; then
+    sudo -u trader .venv-dash/bin/pip install -r requirements-dashboard.txt -q
+fi
+
 if [ "$RESTART" = "--restart" ]; then
     echo "Restarting services..."
     systemctl restart trading-research || true
     systemctl restart trading-controller || true
+    systemctl is-active --quiet trading-dashboard && systemctl restart trading-dashboard || true
     # Paper/live: only restart if currently running
     systemctl is-active --quiet trading-paper && systemctl restart trading-paper || true
     echo "Services restarted"
