@@ -118,6 +118,7 @@ Check the dashboard **Costs → Subscription vs API** table after a day (subscri
   `SELECT agent, date(ts), count(*) FROM api_usage GROUP BY 1,2 ORDER BY 2 DESC;`
 - Check Anthropic's current terms for automated use of a subscription before relying on it long term.
 - Tuning (optional): `LLM_CLI_TIMEOUT` (90 s), `LLM_CLI_CONCURRENCY` (2; each process uses ~230 MB), `LLM_CLI_COOLDOWN` (1800 s), `LLM_CLI_CWD`.
+- Extended thinking is switched **off** for CLI calls (`MAX_THINKING_TOKENS=0`), matching the API path, which never used it. Measured on a research-sized prompt: with thinking on, ~600 hidden output tokens and ~2x latency (all counting against your plan). Override with `LLM_CLI_MAX_THINKING_TOKENS` only if you want it back.
 - Without a key, only `LLM_BACKEND_*=cli` can start; `api` and `hybrid` need `ANTHROPIC_API_KEY` (hybrid for the fallback).
 
 ---

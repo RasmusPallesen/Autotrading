@@ -159,6 +159,20 @@ def test_cli_never_uses_bare_and_strips_api_key(monkeypatch):
     assert kw["cwd"].endswith("cwd")
 
 
+def test_cli_disables_extended_thinking_by_default(monkeypatch):
+    """The API path never used thinking; on the CLI it cost ~600 hidden tokens and ~2x latency."""
+    seen = fake_run(monkeypatch, stdout=cli_ok())
+    make("cli").complete("s", "u")
+    assert seen["kwargs"]["env"]["MAX_THINKING_TOKENS"] == "0"
+
+
+def test_cli_thinking_budget_can_be_overridden(monkeypatch):
+    monkeypatch.setenv("LLM_CLI_MAX_THINKING_TOKENS", "2000")
+    seen = fake_run(monkeypatch, stdout=cli_ok())
+    make("cli").complete("s", "u")
+    assert seen["kwargs"]["env"]["MAX_THINKING_TOKENS"] == "2000"
+
+
 def test_cli_success_logs_zero_cost_subscription_usage(monkeypatch):
     fake_run(monkeypatch, stdout=cli_ok(result="  hello  "))
     store = FakeStore()

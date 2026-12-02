@@ -284,6 +284,11 @@ class LLMClient:
         ]
         env = {k: v for k, v in os.environ.items()
                if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+        # The CLI turns extended thinking on by default; the API path never used it.
+        # Measured on a research-sized prompt: ~600 hidden output tokens and ~2x the
+        # latency, all of it counting against the subscription limit. Off by default
+        # for parity with the API path; override with LLM_CLI_MAX_THINKING_TOKENS.
+        env["MAX_THINKING_TOKENS"] = os.getenv("LLM_CLI_MAX_THINKING_TOKENS", "0")
 
         if not _cli_slots.acquire(timeout=CLI_TIMEOUT_SECONDS):
             raise LLMError("all CLI slots busy", kind="timeout")
