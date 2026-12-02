@@ -165,6 +165,41 @@ Check the dashboard **Costs → Subscription vs API** table after a day (subscri
 
 ---
 
+## Trading agent on the subscription (`LLM_BACKEND_TRADING=cli`)
+
+Verified against the real CLI with the agent's own prompt and parser on synthetic markets: 6/6 valid decisions,
+no parse failures, 2.8-3.6 s per decision, ~3,600 tokens in and ~180 out per call, usage logged as `sub:`.
+
+```bash
+printf '\nLLM_BACKEND_TRADING=cli\n' >> /home/trader/.env_trading
+# trading-live and trading-paper share this file, so the setting applies to both
+```
+Start/restart the agent only when you have checked the account (see below). On startup the log shows the
+backend and the hot-queue cap: `Claude backend: cli | hot-queue decisions per tick: 2`.
+
+**What happens when the subscription is unavailable.** In `cli` mode a failed or rate-limited call returns **HOLD**
+for that symbol: no new trade, nothing sold on the model's say-so. It does not touch protection: regular-hours entries
+carry an Alpaca bracket (stop and target live at the broker) and the software stop-monitor does not use Claude at all.
+After a rate limit the CLI pauses for 30 minutes (`~/.llm_cwd/cli_cooldown.json`, shared by all agents).
+`hybrid` would fall back to the API instead; use it only if the API key works.
+
+**Why the hot queue is capped at 2 decisions per 5-second tick on `cli`/`hybrid`** (10 on `api`; override with
+`HOT_QUEUE_MAX_PER_TICK`). The loop is single-threaded and every decision blocks for ~3-4 s, so a long queue would hold up the
+rest of the tick, including the stop-monitor. Events that wait more than 90 s are discarded as stale anyway. The cap now
+counts every decision, HOLD included; it used to count only trades, so it never bounded the number of Claude calls.
+
+**Plan usage.** The agent made 100-220 decisions per trading day in September, i.e. roughly 0.4-0.8 M tokens per day on its own,
+on top of research and news, and it shares your plan's limits with your own use. Watch **Costs -> Subscription vs API** and
+claude.ai usage for the first days. Memory: each running CLI call is ~230 MB; research, news and trading each allow 2
+concurrent calls (`LLM_CLI_CONCURRENCY`), so check `free -h` on the 4 GB server.
+
+**Before (re)starting `trading-live`** (it has `Restart=no` and trades the live account; nothing has been logged since 21 Sep):
+1. Look at the account in Alpaca: open positions, open orders, and whether old bracket legs are still working.
+2. `systemctl is-active trading-research trading-news` should both be `active`.
+3. Start it when the market is calm, then `journalctl -u trading-live -f` and confirm the backend line and the first decisions.
+
+---
+
 ## Optional: US politician trades (STOCK Act)
 
 The research agent fetches congressional trade disclosures every ~6 hours into its own table and the dashboard

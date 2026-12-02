@@ -53,6 +53,23 @@ SCANNER_TRADE_THRESHOLD = float(config.agent.min_confidence)
 MINI_INTERVAL  = 180  # seconds — re-evaluate held positions (3 min; hot path covers urgent moves)
 SWEEP_INTERVAL = 900  # seconds — full symbol sweep (hot path is primary discovery)
 
+def hot_queue_cap() -> int:
+    """
+    Max Claude decisions per 5-second tick drained from the hot queue.
+
+    The trading loop is single-threaded and every decision is a blocking call. On the API
+    (~1 s) 10 per tick is fine; on the subscription CLI (~3-4 s) a full queue would hold up
+    the rest of the tick (stop-monitor, news hot path) for ~40 s. Events that wait longer than
+    90 s are discarded as stale anyway, so a lower cap loses nothing that was still valid.
+    Override with HOT_QUEUE_MAX_PER_TICK.
+    """
+    env = _os.getenv("HOT_QUEUE_MAX_PER_TICK", "").strip()
+    if env.isdigit() and int(env) >= 1:
+        return int(env)
+    from llm import resolve_backend
+    return 10 if resolve_backend("trading") == "api" else 2
+
+
 # News hot-path: immediately evaluate symbols with fresh high-conviction news signals
 NEWS_HOT_THRESHOLD = 0.70   # min conviction to trigger immediate eval (raised 0.65→0.70 to match news agent BUY bar)
 NEWS_HOT_OVERLAP   = 10     # seconds of lookback overlap to avoid boundary gaps
@@ -1493,18 +1510,20 @@ def _drain_hot_queue(
     research_store,
     earnings_cal,
     locked_symbols: frozenset = frozenset(),
+    max_per_tick: int = 10,
 ) -> None:
     """
     Process any hot-symbol events that arrived since the last tick.
     Each hot event triggers a single-symbol decide → risk → execute pass
     without waiting for the next 5-minute tick.
 
-    We cap at 10 hot events per drain call to handle busier markets now that
-    the hot criteria cover more setups. Events older than 90 seconds are
-    discarded — the bar has aged out and the signal is stale.
+    At most `max_per_tick` Claude decisions are made per call (see hot_queue_cap()). The
+    cap counts every decision, including HOLD: it used to be counted only when a trade
+    followed, so it never bounded the number of blocking Claude calls. Events older than
+    90 seconds are discarded — the bar has aged out and the signal is stale.
     """
     processed = 0
-    while processed < 10:
+    while processed < max_per_tick:
         try:
             symbol, bar_dict = bar_stream.hot_queue.get_nowait()
         except Exception:
@@ -1585,6 +1604,7 @@ def _drain_hot_queue(
                 except Exception:
                     pass
 
+            processed += 1   # count the Claude call itself (HOLD results `continue` below)
             decision = ai_engine.decide(
                 snapshot, portfolio, positions_map.get(symbol),
                 research_signal=research_signal,
@@ -1665,8 +1685,6 @@ def _drain_hot_queue(
 
         except Exception as e:
             logger.warning("[HOT PATH] Error processing %s: %s", symbol, e)
-
-        processed += 1
 
 
 def _drain_news_signals(
@@ -1988,6 +2006,10 @@ def main():
     logger.info("  Loop interval: %ds", config.agent.loop_interval_seconds)
     logger.info("  Base watchlist: %s", config.watchlist.stocks)
     logger.info("  Scanner trade threshold: %.0f%%", SCANNER_TRADE_THRESHOLD * 100)
+    from llm import resolve_backend
+    _hot_cap = hot_queue_cap()
+    logger.info("  Claude backend: %s | hot-queue decisions per tick: %d",
+                resolve_backend("trading"), _hot_cap)
 
     data_fetcher    = AlpacaDataFetcher(config.alpaca)
     massive_fetcher = MassiveIndicatorFetcher()
@@ -2142,6 +2164,7 @@ def main():
                     bar_stream, data_fetcher, ai_engine, executor, risk,
                     store, research_store, earnings_cal,
                     locked_symbols=frozenset(_hot_locked),
+                    max_per_tick=_hot_cap,
                 )
 
             # News hot-path: immediate eval for high-conviction news (≤5s latency)
