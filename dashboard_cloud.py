@@ -465,6 +465,12 @@ def get_conn():
             sslmode="require",
             connect_timeout=10,
         )
+        # The dashboard only reads. Without autocommit, psycopg2 opens a transaction on
+        # the first SELECT and never ends it, so this cached connection sat "idle in
+        # transaction" holding an ACCESS SHARE lock on every table it had read. That
+        # blocks any ALTER TABLE (it stalled a schema change on research_signals and
+        # queues other sessions behind it).
+        conn.autocommit = True
         return "postgres", conn
     except Exception as e:
         st.error(f"DB: {e}")
