@@ -27,6 +27,7 @@ if [ "$RESTART" = "--restart" ]; then
     echo "Restarting services..."
     systemctl restart trading-research || true
     systemctl restart trading-controller || true
+    systemctl is-active --quiet trading-news && systemctl restart trading-news || true
     systemctl is-active --quiet trading-dashboard && systemctl restart trading-dashboard || true
     # Paper/live: only restart if currently running
     systemctl is-active --quiet trading-paper && systemctl restart trading-paper || true
