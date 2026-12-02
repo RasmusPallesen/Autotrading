@@ -715,9 +715,14 @@ def load_api_costs_recent(days: int = 7) -> dict:
 
 
 def load_llm_backend_split(days: int = 7) -> pd.DataFrame:
-    """Per agent: calls served by the subscription CLI vs the paid API (last N days)."""
+    """
+    Per DAY and agent: calls served by the subscription CLI vs the paid API.
+    Covers the last `days` calendar days including today (Copenhagen time, like the
+    other cost views), newest day first. Days/agents without any calls have no row.
+    """
     df = query("""
         SELECT
+            DATE(ts AT TIME ZONE 'Europe/Copenhagen') AS day,
             agent,
             SUM(CASE WHEN model LIKE 'sub:%%' THEN 1 ELSE 0 END) AS sub_calls,
             SUM(CASE WHEN model LIKE 'sub:%%' THEN 0 ELSE 1 END) AS api_calls,
@@ -726,14 +731,16 @@ def load_llm_backend_split(days: int = 7) -> pd.DataFrame:
                      ELSE 0 END)                                 AS sub_tokens,
             SUM(cost_usd)                                        AS api_cost
         FROM api_usage
-        WHERE ts >= NOW() - (? * INTERVAL '1 day')
-        GROUP BY agent
-        ORDER BY agent
+        WHERE DATE(ts AT TIME ZONE 'Europe/Copenhagen')
+              >= (NOW() AT TIME ZONE 'Europe/Copenhagen')::date - (? - 1)
+        GROUP BY day, agent
+        ORDER BY day DESC, agent
     """, (int(days),), silent=True)
     if df.empty:
         return df
     for c in ("sub_calls", "api_calls", "sub_tokens"):
         df[c] = df[c].fillna(0).astype(int)
+    df["day"] = pd.to_datetime(df["day"]).dt.strftime("%Y-%m-%d")
     total = df["sub_calls"] + df["api_calls"]
     df["sub_share"] = (df["sub_calls"] / total.where(total > 0, 1) * 100).round(0).astype(int)
     return df
@@ -1984,21 +1991,23 @@ with tab_costs:
         </div>
     </div>""", unsafe_allow_html=True)
 
-    # Subscription (Claude Code CLI) vs paid API — per agent, last 7 days
+    # Subscription (Claude Code CLI) vs paid API — one row per day and agent, last 7 days
     split_df = load_llm_backend_split(7)
     if not split_df.empty and int(split_df["sub_calls"].sum()) > 0:
-        st.markdown('<div class="section-header">Subscription vs API (7 days)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-header">Subscription vs API — daily (last 7 days)</div>', unsafe_allow_html=True)
         st.caption(
-            "Subscription calls cost $0 per token but count against your plan's usage limit. "
-            "API calls here are fallbacks (or agents not yet switched to the subscription)."
+            "One row per day and agent (Copenhagen time), newest first. Subscription calls cost $0 per token "
+            "but count against your plan's usage limit. API calls here are fallbacks (or agents not yet "
+            "switched to the subscription)."
         )
         _sv = split_df.rename(columns={
-            "agent": "Agent", "sub_calls": "Subscription calls", "api_calls": "API calls",
+            "day": "Date", "agent": "Agent", "sub_calls": "Subscription calls", "api_calls": "API calls",
             "sub_share": "Subscription %", "sub_tokens": "Subscription tokens", "api_cost": "API cost ($)",
         })
         _sv["API cost ($)"] = _sv["API cost ($)"].astype(float).round(4)
         st.dataframe(
-            _sv[["Agent", "Subscription calls", "API calls", "Subscription %", "Subscription tokens", "API cost ($)"]],
+            _sv[["Date", "Agent", "Subscription calls", "API calls", "Subscription %",
+                 "Subscription tokens", "API cost ($)"]],
             use_container_width=True, hide_index=True,
         )
 
