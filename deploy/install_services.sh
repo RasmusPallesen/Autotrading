@@ -121,6 +121,9 @@ SyslogIdentifier=trading-controller
 WantedBy=multi-user.target
 SVCEOF
 
+# ── News agent service (written by its own idempotent script; not started here) ─
+bash "$(dirname "$0")/install_news_service.sh"
+
 # ── Reload and enable ─────────────────────────────────────────────────────────
 systemctl daemon-reload
 systemctl enable trading-research
@@ -133,6 +136,7 @@ echo "  trading-research    — auto-starts on boot, auto-restarts on crash"
 echo "  trading-paper       — manual start only"
 echo "  trading-live        — manual start only, no auto-restart"
 echo "  trading-controller  — auto-starts on boot (iPhone commands)"
+echo "  trading-news        — enabled; start with: bash deploy/install_news_service.sh --start"
 echo ""
 echo "Useful commands:"
 echo "  sudo systemctl start trading-research"

@@ -81,6 +81,29 @@ Or trigger it remotely via ntfy: `restart research`
 
 ---
 
+## News agent as a service
+
+`news_agent.py` (real-time news -> trade signals) used to have no service and was started by hand, in practice as
+**root**. That leaves root-owned files in the project, gives a network-facing agent more rights than it needs, and
+`update.sh --restart` never restarted it, so it kept running old code. It now runs as `trading-news` under `trader`.
+
+Migrating an already running, hand-started agent (as root):
+```bash
+ps -eo pid,user,cmd | grep news_agent          # note the PID and that USER is root
+systemctl status <PID> --no-pager | head -8    # names its service, if it has one
+systemctl disable --now <that service>         # if it is a service; otherwise:  kill <PID>
+bash /home/trader/autotrading/deploy/install_news_service.sh --start
+ps -eo user,cmd | grep news_agent              # must now show trader
+journalctl -u trading-news -f
+```
+The script refuses to start while another `news_agent.py` is running (two instances would process every article, and
+pay for it, twice), fixes root-owned files in the project, and only writes `trading-news.service`. It is safe to re-run.
+From now on `update.sh --restart` restarts it too. Logs: `journalctl -u trading-news -f`.
+
+The news agent stays on the paid API on purpose (small cost, latency-critical, bursty); see the subscription section.
+
+---
+
 ## Optional: Claude through your subscription instead of the paid API
 
 All Claude calls (trading decisions, research, news) go through one client
