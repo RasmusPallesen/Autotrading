@@ -211,6 +211,20 @@ def _fetch_article_body(url: str) -> tuple[str | None, str]:
 
 # ── Market context helper ─────────────────────────────────────────────────────
 
+def _make_data_fetcher():
+    """
+    AlpacaDataFetcher used for the price + 5-day-return context, or None if it cannot be built.
+    (config.py exposes module-level `alpaca`, `agent`, ... -- there is no `config` object inside it.)
+    """
+    try:
+        import config as app_config
+        from data.alpaca_fetcher import AlpacaDataFetcher
+        return AlpacaDataFetcher(app_config.alpaca)
+    except Exception as e:
+        logger.warning("  Market context:       disabled (%s)", e)
+        return None
+
+
 def _get_market_context(data_fetcher, symbol: str) -> tuple[float | None, float | None]:
     """
     Return (current_price, pct_5d_return). Either value may be None on failure.
@@ -460,14 +474,9 @@ def main() -> None:
     seen_ids: set  = set()
 
     # Market context fetcher — provides current price + 5-day return per ticker
-    data_fetcher = None
-    try:
-        from data.alpaca_fetcher import AlpacaDataFetcher
-        from config import config
-        data_fetcher = AlpacaDataFetcher(config.alpaca)
+    data_fetcher = _make_data_fetcher()
+    if data_fetcher is not None:
         logger.info("  Market context:       enabled (price + 5d return per ticker)")
-    except Exception as e:
-        logger.warning("  Market context:       disabled (%s)", e)
 
     running = True
 

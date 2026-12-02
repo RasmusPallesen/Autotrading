@@ -66,6 +66,18 @@ TRADEABLE_CATALYSTS = frozenset({
     "FDA_EVENT", "EARNINGS_SURPRISE", "ANALYST_ACTION",
     "PARTNERSHIP", "GUIDANCE_CHANGE", "LEGAL_RISK",
 })
+
+
+def catalyst_allows_trade(catalyst) -> bool:
+    """
+    Catalyst gate shared by the sweep and the hot path.
+    None = no catalyst information (not a news signal, or the column does not exist yet):
+    allowed, so only conviction gating applies. A news catalyst must be in TRADEABLE_CATALYSTS;
+    watch-only categories such as GENERAL_NEWS are not.
+    """
+    return catalyst is None or catalyst in TRADEABLE_CATALYSTS
+
+
 # Chase guard: don't buy a news name that has already run up this much on the
 # day (measured vs previous close). By the time the news feed surfaces the
 # story the move is often mostly done — chasing it buys the top (CUPR/UUUU).
@@ -680,7 +692,7 @@ def get_dynamic_symbols(
                 # price/volume vocabulary ("surge", "vwap", etc.) that never
                 # appears in news summaries.
                 catalyst = signal.get("catalyst_type")  # None if column not yet migrated
-                if catalyst is not None and catalyst not in TRADEABLE_CATALYSTS:
+                if not catalyst_allows_trade(catalyst):
                     logger.debug(
                         "News discovery skipped (watch-only catalyst %s): %s", catalyst, symbol,
                     )
@@ -1694,7 +1706,7 @@ def _drain_news_signals(
 
         if conv < NEWS_HOT_THRESHOLD:
             continue
-        if catalyst is not None and catalyst not in TRADEABLE_CATALYSTS:
+        if not catalyst_allows_trade(catalyst):
             # GENERAL_NEWS and other watch-only catalysts never trigger a trade.
             # (When catalyst is unknown/unmigrated, fall back to conviction gating.)
             continue

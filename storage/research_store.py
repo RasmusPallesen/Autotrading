@@ -84,7 +84,7 @@ class ResearchStore:
                 sources_used INTEGER,
                 expires_at {tz} NOT NULL,
                 signal_type TEXT DEFAULT 'FUNDAMENTAL',
-                catalyst_type TEXT DEFAULT 'GENERAL_NEWS'
+                catalyst_type TEXT
             )
         """.format(
             serial="SERIAL" if self._backend == "postgres" else "INTEGER AUTOINCREMENT",
@@ -146,11 +146,11 @@ class ResearchStore:
                 with self.conn.cursor() as cur:
                     cur.execute(
                         "ALTER TABLE research_signals "
-                        "ADD COLUMN IF NOT EXISTS catalyst_type TEXT DEFAULT 'GENERAL_NEWS'"
+                        "ADD COLUMN IF NOT EXISTS catalyst_type TEXT"
                     )
             else:
                 self.conn.execute(
-                    "ALTER TABLE research_signals ADD COLUMN catalyst_type TEXT DEFAULT 'GENERAL_NEWS'"
+                    "ALTER TABLE research_signals ADD COLUMN catalyst_type TEXT"
                 )
                 self.conn.commit()
             logger.info("ResearchStore: added catalyst_type column")
@@ -214,7 +214,9 @@ class ResearchStore:
             vals.append(signal_type)
         if self._has_catalyst_type:
             cols.append("catalyst_type")
-            vals.append(catalyst_type or "GENERAL_NEWS")
+            # Only news signals have a catalyst. Everything else stays NULL (= not a news signal),
+            # so the catalyst gate never mistakes a research/technical signal for watch-only news.
+            vals.append(catalyst_type)
 
         placeholders = ",".join(["%s"] * len(vals))
         sql = f"INSERT INTO research_signals ({', '.join(cols)}) VALUES ({placeholders})"

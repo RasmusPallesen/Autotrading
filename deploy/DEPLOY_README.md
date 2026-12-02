@@ -104,6 +104,25 @@ The news agent stays on the paid API on purpose (small cost, latency-critical, b
 
 ---
 
+## One-time database change: `research_signals.catalyst_type`
+
+The news agent stores Claude's classification of each story (FDA_EVENT, GENERAL_NEWS, ...) so the trader can treat
+`GENERAL_NEWS` as watch-only. The app's database role does **not own** `research_signals`, so it cannot add the column
+itself. Symptom in the logs: `could not add catalyst_type column (must be owner of table research_signals)`. Until the
+column exists the watch-only gate is **inactive** (only the conviction thresholds apply).
+
+Run this once in the Supabase SQL editor (it runs as the table owner):
+```sql
+ALTER TABLE research_signals ADD COLUMN IF NOT EXISTS catalyst_type TEXT;
+```
+- Do it **after** this fix is deployed. Older code stamped every non-news signal `GENERAL_NEWS`, which the hot path
+  would then have skipped. Now only news rows carry a catalyst; everything else stays NULL (= allowed).
+- No default on purpose: existing rows become NULL, i.e. not blocked.
+- The column is detected when a process starts, so afterwards restart `trading-research`, `trading-news` and the
+  trading agent(s).
+
+---
+
 ## Optional: Claude through your subscription instead of the paid API
 
 All Claude calls (trading decisions, research, news) go through one client
