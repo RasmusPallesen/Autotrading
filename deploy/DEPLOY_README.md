@@ -188,6 +188,14 @@ After a rate limit the CLI pauses for 30 minutes (`~/.llm_cwd/cli_cooldown.json`
 rest of the tick, including the stop-monitor. Events that wait more than 90 s are discarded as stale anyway. The cap now
 counts every decision, HOLD included; it used to count only trades, so it never bounded the number of Claude calls.
 
+**Calls that cannot lead to a trade are skipped.** On its first night on the subscription the agent spent 25 calls
+(~125,000 tokens) on one sweep while the account was fully invested (buying power $0.38): every answer was HOLD
+because nothing could be bought. An **unheld** symbol is now skipped when `max(cash, buying power)` is under the $10
+minimum trade (the same test the risk manager applies) and no cash can be freed. Cash is only freed by rotation (sell the
+weakest holding), which happens only in the regular session and only when the account is at `max_open_positions`.
+Held symbols are always evaluated, funded accounts are unaffected, and the sweep, hot queue and news path all use the
+same rule. In the log: `Skipping Claude for N unheld symbol(s): cannot be funded ...`.
+
 **Plan usage.** The agent made 100-220 decisions per trading day in September, i.e. roughly 0.4-0.8 M tokens per day on its own,
 on top of research and news, and it shares your plan's limits with your own use. Watch **Costs -> Subscription vs API** and
 claude.ai usage for the first days. Memory: each running CLI call is ~230 MB; research, news and trading each allow 2

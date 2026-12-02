@@ -53,6 +53,41 @@ SCANNER_TRADE_THRESHOLD = float(config.agent.min_confidence)
 MINI_INTERVAL  = 180  # seconds — re-evaluate held positions (3 min; hot path covers urgent moves)
 SWEEP_INTERVAL = 900  # seconds — full symbol sweep (hot path is primary discovery)
 
+MIN_TRADE_NOTIONAL = 10.0   # the minimum trade RiskManager.check enforces
+
+
+def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict) -> bool:
+    """
+    True when asking Claude about `symbol` cannot lead to a trade, so the call is wasted tokens.
+
+    That is the case for a symbol we do not hold when there is no money to buy it and no way to
+    free any. Money can only be freed by portfolio rotation (sell the weakest holding to fund a
+    better buy), and execute_opportunity_sell only does that in the regular session and only when
+    the account is already at max_open_positions.
+
+    The funds test mirrors RiskManager.check (max(cash, buying_power) against the $10 minimum), so
+    this never skips a symbol the risk manager would have approved. Held symbols are never skipped:
+    the model may want to sell them.
+    """
+    if symbol in positions_map:
+        return False
+    if is_market_open() and len(positions_map) >= config.risk.max_open_positions:
+        return False   # rotation can free cash
+    available = max(float(portfolio.get("cash", 0) or 0), float(portfolio.get("buying_power", 0) or 0))
+    return available < MIN_TRADE_NOTIONAL
+
+
+def drop_unfundable_buys(snapshots: list, portfolio: dict, positions_map: dict) -> tuple:
+    """Sweep filter: (snapshots worth asking Claude about, symbols skipped), via buy_is_unfundable()."""
+    kept, skipped = [], []
+    for snap in snapshots:
+        if buy_is_unfundable(snap.symbol, portfolio, positions_map):
+            skipped.append(snap.symbol)
+        else:
+            kept.append(snap)
+    return kept, skipped
+
+
 def hot_queue_cap() -> int:
     """
     Max Claude decisions per 5-second tick drained from the hot queue.
@@ -982,6 +1017,20 @@ def run_loop(
         )
         return
 
+    # 7b. Skip symbols we cannot buy and cannot fund by rotation: asking Claude about them can only
+    # end in HOLD (or a risk-manager block), and each call costs ~5,000 subscription tokens.
+    snapshots, _unfundable = drop_unfundable_buys(snapshots, portfolio, positions_map)
+    if _unfundable:
+        logger.info(
+            "Skipping Claude for %d unheld symbol(s): cannot be funded (cash=$%.2f, buying power=$%.2f, "
+            "need $%.0f) and rotation is not possible right now",
+            len(_unfundable), float(portfolio.get("cash", 0) or 0),
+            float(portfolio.get("buying_power", 0) or 0), MIN_TRADE_NOTIONAL,
+        )
+    if not snapshots:
+        logger.info("No symbol worth a Claude call this sweep (nothing held, nothing fundable)")
+        return []
+
     # 7. AI decisions — pass research signals, Massive indicators, and earnings context
     decisions = ai_engine.decide_batch(
         snapshots,
@@ -1566,6 +1615,11 @@ def _drain_hot_queue(
 
             positions_map = {p["symbol"]: p for p in positions}
 
+            # Unheld symbol we cannot pay for (and cannot rotate into): a Claude call cannot lead to a trade
+            if buy_is_unfundable(symbol, portfolio, positions_map):
+                logger.debug("[HOT PATH] %s skipped — cannot be funded, no rotation possible", symbol)
+                continue
+
             # Skip evaluation entirely for locked held positions — no sell will fire anyway
             if symbol in locked_symbols and symbol in positions_map:
                 logger.debug("[HOT PATH] %s skipped — locked by user (sell evaluation suppressed)", symbol)
@@ -1746,6 +1800,10 @@ def _drain_news_signals(
             logger.warning("[NEWS HOT] Portfolio fetch failed: %s", e)
             continue
         positions_map = {p["symbol"]: p for p in positions}
+
+        if buy_is_unfundable(symbol, portfolio, positions_map):
+            logger.info("[NEWS HOT] %s skipped — cannot be funded and no rotation possible right now", symbol)
+            continue
 
         df = None
         if bar_stream:
