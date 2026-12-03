@@ -52,7 +52,7 @@ def _notify(title: str, message: str, priority: str = "default"):
             c for c in title
             if unicodedata.category(c) not in ("So", "Sm") and ord(c) < 256
         ).strip() or title.encode("ascii", "ignore").decode("ascii")
-        requests.post(
+        resp = requests.post(
             f"{NTFY_BASE}/{NOTIFY_TOPIC}",
             data=message.encode("utf-8"),
             headers={
@@ -62,8 +62,39 @@ def _notify(title: str, message: str, priority: str = "default"):
             },
             timeout=5,
         )
+        if resp.status_code != 200:
+            # ntfy.sh answers 429 when its rate/quota limit is hit: the reply is then silently
+            # lost, which looks like "the command was ignored". Make that visible in the log.
+            logger.warning("ntfy reply '%s' not delivered: HTTP %s %s",
+                           safe_title, resp.status_code, resp.text[:200])
     except Exception as e:
         logger.warning("Notification error: %s", e)
+
+
+def _extract_command(raw_text: str) -> str:
+    """
+    Pull the command out of whatever the sender produced: plain text ("status"),
+    form-encoded ("message=status", e.g. a shortcut or curl -d "message=status") or a JSON
+    body ({"message": "status"}).
+    """
+    text = (raw_text or "").strip()
+    if text.startswith("{"):
+        try:
+            return str(json.loads(text).get("message", text)).strip()
+        except Exception:
+            return text
+    head = text.split("=", 1)[0]
+    if "=" in text and " " not in head and len(head) < 20:
+        from urllib.parse import parse_qs
+        try:
+            parsed = parse_qs(text)
+            if "message" in parsed:
+                return parsed["message"][0].strip()
+            if parsed:
+                return list(parsed.values())[0][0].strip()
+        except Exception:
+            pass
+    return text
 
 
 def _poll_commands() -> list:
@@ -74,6 +105,7 @@ def _poll_commands() -> list:
     try:
         resp = requests.get(f"{NTFY_BASE}/{CMD_TOPIC}/json", params=params, timeout=10)
         if resp.status_code != 200:
+            logger.warning("ntfy poll failed: HTTP %s %s", resp.status_code, resp.text[:200])
             return []
         messages = []
         for line in resp.text.strip().splitlines():
@@ -86,14 +118,7 @@ def _poll_commands() -> list:
                 _last_message_id = msg.get("id", _last_message_id)
                 text = msg.get("message", "").strip()
 
-                # Handle case where iOS Shortcuts sends JSON as the message body
-                # e.g. {"topic":"rasmus-cmd-1306","message":"status"}
-                if text.startswith("{"):
-                    try:
-                        inner = json.loads(text)
-                        text = inner.get("message", text).strip()
-                    except Exception:
-                        pass
+                text = _extract_command(text)
 
                 if text:
                     messages.append(text)
@@ -131,7 +156,8 @@ def _is_active(service: str) -> bool:
 def _get_status() -> str:
     lines = ["Agent Status:"]
     for label, svc in [("Paper", "trading-paper"), ("Live", "trading-live"),
-                        ("Research", "trading-research"), ("Controller", "trading-controller")]:
+                        ("Research", "trading-research"), ("News", "trading-news"),
+                        ("Controller", "trading-controller")]:
         state = "RUNNING" if _is_active(svc) else "stopped"
         lines.append(f"  {label}: {state}")
     lines.append(f"  Time: {datetime.now().strftime('%H:%M:%S')} (UTC)")
