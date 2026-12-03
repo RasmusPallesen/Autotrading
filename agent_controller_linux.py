@@ -43,6 +43,15 @@ SERVICES = {
 }
 
 
+def _ntfy_headers(extra: dict = None) -> dict:
+    """Headers for ntfy requests; adds the access token of a self-hosted server (NTFY_TOKEN)."""
+    h = dict(extra or {})
+    token = os.getenv("NTFY_TOKEN", "").strip()
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    return h
+
+
 def _notify(title: str, message: str, priority: str = "default"):
     if not NOTIFY_TOPIC:
         return
@@ -55,11 +64,11 @@ def _notify(title: str, message: str, priority: str = "default"):
         resp = requests.post(
             f"{NTFY_BASE}/{NOTIFY_TOPIC}",
             data=message.encode("utf-8"),
-            headers={
+            headers=_ntfy_headers({
                 "Title": safe_title,
                 "Priority": priority,
                 "Content-Type": "text/plain; charset=utf-8",
-            },
+            }),
             timeout=5,
         )
         if resp.status_code != 200:
@@ -103,7 +112,8 @@ def _poll_commands() -> list:
         return []
     params = {"poll": "1", "since": _last_message_id if _last_message_id else "1m"}
     try:
-        resp = requests.get(f"{NTFY_BASE}/{CMD_TOPIC}/json", params=params, timeout=10)
+        resp = requests.get(f"{NTFY_BASE}/{CMD_TOPIC}/json", params=params,
+                            headers=_ntfy_headers(), timeout=10)
         if resp.status_code != 200:
             logger.warning("ntfy poll failed: HTTP %s %s", resp.status_code, resp.text[:200])
             return []

@@ -44,6 +44,15 @@ SERVICES = {
 }
 
 
+def _ntfy_headers(extra: dict = None) -> dict:
+    """Headers for ntfy requests; adds the access token of a self-hosted server (NTFY_TOKEN)."""
+    h = dict(extra or {})
+    token = os.getenv("NTFY_TOKEN", "").strip()
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    return h
+
+
 def _notify(title: str, message: str, priority: str = "default"):
     if not NOTIFY_TOPIC:
         return
@@ -53,16 +62,21 @@ def _notify(title: str, message: str, priority: str = "default"):
             c for c in title
             if unicodedata.category(c) not in ("So", "Sm") and ord(c) < 256
         ).strip() or title.encode("ascii", "ignore").decode("ascii")
-        requests.post(
+        resp = requests.post(
             f"{NTFY_BASE}/{NOTIFY_TOPIC}",
             data=message.encode("utf-8"),
-            headers={
+            headers=_ntfy_headers({
                 "Title": safe_title,
                 "Priority": priority,
                 "Content-Type": "text/plain; charset=utf-8",
-            },
+            }),
             timeout=5,
         )
+        if resp.status_code != 200:
+            # e.g. 429 "daily message quota reached" on ntfy.sh: the reply is lost, which looks
+            # like "the command was ignored".
+            logger.warning("ntfy reply '%s' not delivered: HTTP %s %s",
+                           safe_title, resp.status_code, resp.text[:200])
     except Exception as e:
         logger.warning("Notification error: %s", e)
 
@@ -102,8 +116,10 @@ def _poll_commands() -> list:
         return []
     params = {"poll": "1", "since": _last_message_id if _last_message_id else "1m"}
     try:
-        resp = requests.get(f"{NTFY_BASE}/{CMD_TOPIC}/json", params=params, timeout=10)
+        resp = requests.get(f"{NTFY_BASE}/{CMD_TOPIC}/json", params=params,
+                            headers=_ntfy_headers(), timeout=10)
         if resp.status_code != 200:
+            logger.warning("ntfy poll failed: HTTP %s %s", resp.status_code, resp.text[:200])
             return []
         messages = []
         for line in resp.text.strip().splitlines():
@@ -245,12 +261,12 @@ def _handle_command(raw: str):
                 requests.post(
                     f"{NTFY_BASE}/{NOTIFY_TOPIC}",
                     data="Tap to open live trading dashboard with logs".encode("utf-8"),
-                    headers={
+                    headers=_ntfy_headers({
                         "Title": "Live Dashboard",
                         "Priority": "default",
                         "Click": DASHBOARD_URL,
                         "Content-Type": "text/plain; charset=utf-8",
-                    },
+                    }),
                     timeout=5,
                 )
                 logger.info("Sent dashboard URL: %s", DASHBOARD_URL)

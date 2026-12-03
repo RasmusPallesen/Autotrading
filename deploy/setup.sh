@@ -97,6 +97,10 @@ export DATABASE_URL=""
 
 export NTFY_TOPIC=""
 export NTFY_CMD_TOPIC=""
+# Self-hosted ntfy (deploy/install_ntfy.sh fills these in). Leave unset to use ntfy.sh,
+# whose free quota is 250 messages/day per IP.
+# export NTFY_BASE_URL="https://ntfy.example.com"
+# export NTFY_TOKEN=""
 
 export MASSIVE_API_KEY=""
 export REDDIT_CLIENT_ID=""
