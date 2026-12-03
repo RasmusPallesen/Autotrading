@@ -141,7 +141,7 @@ SECTOR_MAP = {
     # AI Software
     "MSFT": "AI_SOFTWARE", "GOOGL": "AI_SOFTWARE", "META": "AI_SOFTWARE",
     "AMZN": "AI_SOFTWARE", "PLTR": "AI_SOFTWARE", "AI": "AI_SOFTWARE",
-    "SOUN": "AI_SOFTWARE", "BBAI": "AI_SOFTWARE",
+    "SOUN": "AI_SOFTWARE", "BBAI": "AI_SOFTWARE", "ANT": "AI_SOFTWARE",  # Anthropic (Nasdaq, listed Nov 2026)
     # Green Energy
     "ENPH": "GREEN_ENERGY", "SEDG": "GREEN_ENERGY", "FSLR": "GREEN_ENERGY",
     "NEE": "GREEN_ENERGY", "PLUG": "GREEN_ENERGY", "BE": "GREEN_ENERGY",
@@ -157,7 +157,7 @@ SECTOR_MAP = {
     # Drone & Defence
     "KTOS": "DRONE", "AVAV": "DRONE", "RCAT": "DRONE",
     "NOC": "DRONE", "LMT": "DRONE", "RTX": "DRONE",
-    "AXON": "DRONE", "UMAC": "DRONE",
+    "AXON": "DRONE", "UMAC": "DRONE", "SPCX": "DRONE",  # SpaceX (Nasdaq, listed Jun 2026): space & defence
     # General
     "AAPL": "GENERAL", "TSLA": "GENERAL", "COIN": "GENERAL", "MSTR": "GENERAL",
 }

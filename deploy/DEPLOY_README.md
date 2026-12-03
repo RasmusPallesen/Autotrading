@@ -353,3 +353,15 @@ sudo bash deploy/install_trader_site.sh --domain trader.hookup.dk --public      
   table is deliberately not used (intended notionals, not fills).
 - `update.sh` refreshes the static files; `install_trader_site.sh --disable` removes the site.
 - **Review the copy and disclosures (`trader_site/static/index.html`) before using `--public`.**
+
+## Fractional buys and the watchlist additions (SPCX, ANT)
+
+When one whole share costs more than the sized position (about $17-25 on a ~$170 account), the agent now
+buys a **fraction of a share** with a notional market order, in regular hours only and only if the broker
+lists the symbol as `fractionable` (new listings often are not yet; those are skipped with a warning).
+Alpaca allows no bracket on fractional orders, so these positions have **no broker-side stop**:
+- while the agent runs, the software stop-monitor (every ~5 s) enforces the stop and target;
+- overnight, a fractional-only position cannot get a protective stop (the log says `OVERNIGHT RISK`); a
+  position with at least one whole share gets a stop for the whole shares only.
+Set `FRACTIONAL_BUYS=0` in `.env_trading` (and restart `trading-live`) to go back to whole shares only.
+`SPCX` (SpaceX, Nasdaq) and `ANT` (Anthropic, Nasdaq) were added to `watchlist.json` (57 symbols).

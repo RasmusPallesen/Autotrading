@@ -47,6 +47,10 @@ class RiskConfig:
     max_daily_drawdown_pct: float = 0.04
     max_open_positions: int = 5
     min_settled_cash_reserve: float = 30.0   # Always keep $30 settled for HIGH urgency signals
+    # Buy a fraction of a share when one whole share costs more than the sized position (regular
+    # hours only, symbol must be fractionable). Alpaca allows no bracket on fractional orders, so
+    # such positions are protected by the software stop-monitor only. FRACTIONAL_BUYS=0 disables.
+    allow_fractional: bool = os.getenv("FRACTIONAL_BUYS", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class WatchlistConfig:

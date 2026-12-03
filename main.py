@@ -67,6 +67,19 @@ def sell_filled(result) -> bool:
     return isinstance(result, dict) and not result.get("skipped")
 
 
+_fractional_checker = None   # callable symbol -> bool (broker asset lookup), set in main()
+
+
+def fractional_ok(symbol: str) -> bool:
+    """A fractional buy is possible: enabled in the config and the broker lists the symbol as fractionable."""
+    if _fractional_checker is None or not config.risk.allow_fractional:
+        return False
+    try:
+        return bool(_fractional_checker(symbol))
+    except Exception:
+        return False
+
+
 def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_map: dict, atr=None) -> bool:
     """
     True when one whole share of an UNHELD symbol costs more than the largest position the risk
@@ -79,6 +92,8 @@ def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_ma
     """
     if symbol in positions_map:
         return False
+    if fractional_ok(symbol):
+        return False        # a fraction of a share can always be bought
     try:
         price = float(price)
         equity = float(portfolio.get("equity", 0) or 0)
@@ -537,7 +552,8 @@ def protect_unbracketed_positions(data_fetcher, executor, store) -> list:
         sym = p["symbol"]
         try:
             if math.floor(abs(float(p["qty"]))) < 1:
-                logger.warning("Protective stop %s skipped - less than one whole share", sym)
+                logger.warning("OVERNIGHT RISK: %s (%.4f shares) is a fractional position: no stop order can be placed, "
+                               "it stays unprotected until the next session", sym, abs(float(p["qty"])))
                 continue
             if executor.has_gtc_stop(sym):
                 logger.info("Protective stop %s not needed - a GTC stop is already working", sym)
@@ -2292,6 +2308,11 @@ def main():
     ai_engine.set_daily_provider(
         lambda sym: (data_fetcher.get_daily_context(sym), data_fetcher.get_daily_context("SPY"))
     )
+    global _fractional_checker
+    _fractional_checker = executor.is_fractionable
+    risk.set_fractionable_checker(executor.is_fractionable)
+    if config.risk.allow_fractional:
+        logger.info("Fractional buys: ON (regular hours, fractionable symbols only; software-monitored stops)")
     ai_engine.set_regime_provider(lambda: _regime_cache[:2])
     ai_engine.set_history_provider(lambda sym, held: store.get_symbol_history(sym, held=held))
 
