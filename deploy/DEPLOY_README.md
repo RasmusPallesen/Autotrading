@@ -61,6 +61,10 @@ Every time you push to GitHub:
 ssh root@YOUR_SERVER_IP
 bash /home/trader/autotrading/deploy/update.sh --restart
 ```
+`--restart` restarts research, controller, news and dashboard, and also `trading-paper` / `trading-live`
+**if they are running** (a stopped agent is never started). Its in-memory state (re-entry cooldowns,
+settlement tracker) resets, open positions keep their broker-side stops. Add `--no-live` to leave
+`trading-live` alone and restart it yourself.
 
 Or trigger it remotely via ntfy: `restart research`
 
