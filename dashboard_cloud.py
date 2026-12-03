@@ -735,7 +735,8 @@ def load_llm_backend_split(days: int = 7) -> pd.DataFrame:
             SUM(CASE WHEN model LIKE 'sub:%%'
                      THEN input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens
                      ELSE 0 END)                                 AS sub_tokens,
-            SUM(cost_usd)                                        AS api_cost
+            SUM(cost_usd)                                        AS api_cost,
+            TO_CHAR(MAX(ts) AT TIME ZONE 'Europe/Copenhagen', 'HH24:MI:SS') AS last_call
         FROM api_usage
         WHERE DATE(ts AT TIME ZONE 'Europe/Copenhagen')
               >= (NOW() AT TIME ZONE 'Europe/Copenhagen')::date - (? - 1)
@@ -2002,18 +2003,19 @@ with tab_costs:
     if not split_df.empty and int(split_df["sub_calls"].sum()) > 0:
         st.markdown('<div class="section-header">Subscription vs API — daily (last 7 days)</div>', unsafe_allow_html=True)
         st.caption(
-            "One row per day and agent (Copenhagen time), newest first. Subscription calls cost $0 per token "
+            "One row per day and agent (Copenhagen time), newest first; 'Last call' is the time of the agent's "
+            "most recent call that day. Subscription calls cost $0 per token "
             "but count against your plan's usage limit. API calls here are fallbacks (or agents not yet "
             "switched to the subscription)."
         )
         _sv = split_df.rename(columns={
             "day": "Date", "agent": "Agent", "sub_calls": "Subscription calls", "api_calls": "API calls",
-            "sub_share": "Subscription %", "sub_tokens": "Subscription tokens", "api_cost": "API cost ($)",
+            "last_call": "Last call", "sub_share": "Subscription %", "sub_tokens": "Subscription tokens", "api_cost": "API cost ($)",
         })
         _sv["API cost ($)"] = _sv["API cost ($)"].astype(float).round(4)
         st.dataframe(
-            _sv[["Date", "Agent", "Subscription calls", "API calls", "Subscription %",
-                 "Subscription tokens", "API cost ($)"]],
+            _sv[["Date", "Agent", "Subscription calls", "API calls", "Last call",
+                 "Subscription %", "Subscription tokens", "API cost ($)"]],
             use_container_width=True, hide_index=True,
         )
 
