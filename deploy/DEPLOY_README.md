@@ -293,3 +293,22 @@ subscribe to both topics again on that server. Shortcuts that publish commands m
 URL and login.
 
 Note: the `trading-controller` unit starts `agent_controller.py`, not `agent_controller_linux.py`.
+
+## Run trading-live only around the trading day
+
+```bash
+sudo bash deploy/install_live_schedule.sh --enable     # --disable to go back to manual, --status to inspect
+```
+
+`trading-live` is then started Mon-Fri 09:00 US/Eastern (30 minutes before the 09:30 open, DST handled by
+systemd) and stops itself at the close. It asks the Alpaca clock every minute (`TRADING_SESSION_ONLY=1`,
+set by a drop-in), so holidays and early-close days are handled: on a holiday it starts, sees that the
+market does not open soon, and exits. A backstop timer stops it at 16:10 ET. Starting it by hand outside
+the window exits immediately; run `--disable` first if you want to run it outside the window.
+
+`update.sh --restart` restarts `trading-live` only while it is running, so an update at night simply lets
+the 09:00 timer start the new code.
+
+**Trade-off:** while the agent is down there is no software stop-monitor and no extended-hours exit.
+Regular-hours entries carry a broker bracket; a position opened pre-market (09:00-09:30 ET, limit order,
+no bracket) has no stop until the next session.
