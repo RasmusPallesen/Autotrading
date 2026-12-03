@@ -21,6 +21,19 @@ def _is_postgres() -> bool:
     return DATABASE_URL.startswith("postgresql") or DATABASE_URL.startswith("postgres")
 
 
+def keeps_existing_signal(old_sentiment, old_conviction, new_sentiment, new_conviction) -> bool:
+    """Precedence for mechanical writers: never replace a bearish signal with a non-bearish one,
+    and never replace a signal with a weaker (or equal) one."""
+    old_s = (old_sentiment or "").upper()
+    new_s = (new_sentiment or "").upper()
+    if old_s == "BEARISH" and new_s != "BEARISH":
+        return True
+    try:
+        return float(old_conviction or 0) >= float(new_conviction or 0)
+    except (TypeError, ValueError):
+        return False
+
+
 class ResearchStore:
     """
     Stores and retrieves research signals.
@@ -191,8 +204,27 @@ class ResearchStore:
         ttl_hours: int = 4,
         signal_type: str = "FUNDAMENTAL",
         catalyst_type: str = None,
-    ):
-        """Write a research signal, replacing any existing signal for this symbol."""
+        protect_existing: bool = False,
+    ) -> bool:
+        """
+        Write a research signal, replacing any existing signal for this symbol.
+
+        With protect_existing=True (used by the mechanical technical/momentum/keyword writers) an
+        active signal is kept when it is bearish and the new one is not, or when it is at least as
+        convincing. Without this a 3-minute technical blip deleted a fresh news or fundamental
+        signal, including the SELL reason for a held position. Returns False when skipped.
+        """
+        if protect_existing:
+            existing = self.get_signal(symbol)
+            if existing and keeps_existing_signal(
+                existing.get("sentiment"), existing.get("conviction"), sentiment, conviction
+            ):
+                logger.info(
+                    "Signal for %s kept: active %s %.0f%% [%s] outranks new %s %.0f%% [%s]",
+                    symbol, existing.get("sentiment"), float(existing.get("conviction") or 0) * 100,
+                    existing.get("signal_type"), sentiment, conviction * 100, signal_type,
+                )
+                return False
         now = datetime.now(timezone.utc)
         expires = now + timedelta(hours=ttl_hours)
 
@@ -225,6 +257,7 @@ class ResearchStore:
             "Research signal written for %s: %s %.0f%% [%s]",
             symbol, sentiment, conviction * 100, signal_type,
         )
+        return True
 
     def get_signal(self, symbol: str) -> Optional[dict]:
         """Get the most recent non-expired signal for a symbol."""

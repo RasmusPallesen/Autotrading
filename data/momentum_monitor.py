@@ -245,8 +245,10 @@ class MomentumMonitor:
         now_utc = datetime.now(timezone.utc)
         today_str = now_utc.strftime("%Y-%m-%d")
 
-        # Only fire before 18:00 UTC (2pm ET) — early volume surge is more meaningful
-        if now_utc.hour >= 18:
+        # Only fire before 14:00 US/Eastern — early volume surge is more meaningful (DST-aware)
+        from zoneinfo import ZoneInfo
+        now_et = now_utc.astimezone(ZoneInfo("America/New_York"))
+        if now_et.hour >= 14:
             return None
 
         # Filter to today's bars
@@ -266,7 +268,7 @@ class MomentumMonitor:
             return None
 
         # Project today's volume to full day (based on how much of the day has elapsed)
-        market_open_utc = now_utc.replace(hour=13, minute=30, second=0, microsecond=0)
+        market_open_utc = now_et.replace(hour=9, minute=30, second=0, microsecond=0).astimezone(timezone.utc)
         elapsed_min = max((now_utc - market_open_utc).total_seconds() / 60, 1)
         projected_vol = today_vol * (390 / elapsed_min)  # 390 min = full trading day
 
