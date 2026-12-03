@@ -229,3 +229,16 @@ def test_news_hot_path_skips_unfundable_symbol_before_fetching_anything(closed):
 def test_news_hot_path_proceeds_when_funded(closed):
     fetcher, engine = _run_news(FUNDED)
     assert fetcher.bar_requests == 1              # control: the guard is the only thing that stopped it above
+
+
+def test_news_hot_path_skips_bearish_signal_on_unheld_symbol(closed):
+    class BearishStore(NewsStore):
+        def get_signals_since(self, since):
+            return [{"symbol": "NEWS", "conviction": 0.9, "sentiment": "BEARISH",
+                     "signal_type": "FUNDAMENTAL", "catalyst_type": None}]
+
+    main._last_news_drain = 0.0
+    main._last_evaluated.clear()
+    fetcher, engine = Fetcher(FUNDED), Engine()
+    main._drain_news_signals(BearishStore(), fetcher, engine, None, None, None, None)
+    assert engine.calls == 0 and fetcher.bar_requests == 0

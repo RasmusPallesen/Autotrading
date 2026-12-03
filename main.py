@@ -1852,6 +1852,11 @@ def _drain_news_signals(
         if buy_is_unfundable(symbol, portfolio, positions_map):
             logger.info("[NEWS HOT] %s skipped — cannot be funded and no rotation possible right now", symbol)
             continue
+        # A bearish signal on a stock we do not own cannot lead to a trade (no shorting):
+        # asking Claude would only produce a SELL that is then ignored.
+        if str(sig.get("sentiment", "")).upper() == "BEARISH" and symbol not in positions_map:
+            logger.info("[NEWS HOT] %s skipped — bearish signal and no position to sell", symbol)
+            continue
 
         df = None
         if bar_stream:
@@ -1891,6 +1896,14 @@ def _drain_news_signals(
 
         snapshot = compute_signals(symbol, df)
         if not snapshot:
+            continue
+
+        # One share costs more than the largest position we may ever hold: a BUY ends in qty=0.
+        if price_exceeds_position_cap(symbol, snapshot.current_price, portfolio, positions_map):
+            logger.info(
+                "[NEWS HOT] %s skipped — one share ($%.2f) exceeds the largest allowed position",
+                symbol, snapshot.current_price,
+            )
             continue
 
         research_signal = None
