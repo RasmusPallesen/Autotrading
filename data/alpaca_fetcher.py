@@ -117,6 +117,10 @@ class AlpacaDataFetcher:
 
         return result
 
+    def get_clock(self):
+        """Alpaca market clock (is_open, next_open, next_close, timestamp); knows holidays."""
+        return self.trading_client.get_clock()
+
     def get_account(self) -> dict:
         """Returns account info including equity, buying power, cash."""
         account = self.trading_client.get_account()

@@ -438,44 +438,37 @@ def check_market_regime(alpaca_config) -> tuple:
     return regime_mode, reason
 
 
+def _now_et():
+    """Current time in US/Eastern (DST-aware). The sessions below were hardcoded in UTC, which is
+    only right in summer: in winter every boundary was an hour early, so the agent treated
+    08:30-09:30 ET as regular hours and 15:00-16:00 ET as post-market."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
 def is_market_open() -> bool:
-    """
-    Returns True if NYSE regular session is open (09:30-16:00 ET).
-    NYSE hours: Mon-Fri 09:30-16:00 ET = 13:30-20:00 UTC.
-    """
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
+    """True during the NYSE regular session, Mon-Fri 09:30-16:00 ET (no holiday calendar)."""
+    now = _now_et()
     if now.weekday() >= 5:
         return False
-    return _dtime(13, 30) <= now.time() <= _dtime(20, 0)
+    return _dtime(9, 30) <= now.time() < _dtime(16, 0)
 
 
 def is_pre_market() -> bool:
-    """
-    Returns True during Alpaca-supported pre-market session (04:00–09:30 ET).
-    Pre-market: Mon-Fri 04:00–09:30 ET = 08:00–13:30 UTC.
-    Extended-hours orders require limit orders with extended_hours=True.
-    """
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
+    """True during Alpaca's pre-market session, Mon-Fri 04:00-09:30 ET (limit orders only)."""
+    now = _now_et()
     if now.weekday() >= 5:
         return False
-    t = now.time()
-    return _dtime(8, 0) <= t < _dtime(13, 30)  # 08:00–13:29 UTC = 04:00–09:29 ET
+    return _dtime(4, 0) <= now.time() < _dtime(9, 30)
 
 
 def is_post_market() -> bool:
-    """
-    Returns True during Alpaca-supported post-market session (16:00-20:00 ET).
-    Post-market: Mon-Fri 16:00-20:00 ET = 20:00-00:00 UTC.
-    Extended-hours orders require limit orders with extended_hours=True.
-    """
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
+    """True during Alpaca's post-market session, Mon-Fri 16:00-20:00 ET (limit orders only)."""
+    now = _now_et()
     if now.weekday() >= 5:
         return False
-    t = now.time()
-    return t >= _dtime(20, 0)  # 20:00-23:59 UTC = 16:00-20:00 ET
+    return _dtime(16, 0) <= now.time() < _dtime(20, 0)
 
 
 def is_extended_hours() -> bool:
@@ -486,6 +479,36 @@ def is_extended_hours() -> bool:
 def is_trading_hours() -> bool:
     """Returns True during regular market hours, pre-market, or post-market."""
     return is_market_open() or is_pre_market() or is_post_market()
+
+
+# ── Session guard: only run around the trading day ────────────────────────────
+# With TRADING_SESSION_ONLY=1 (set for trading-live by deploy/install_live_schedule.sh) the agent
+# runs from SESSION_LEAD_MINUTES before the open until the close and then exits by itself.
+# The Alpaca clock is used, so holidays and early-close days are handled; a timer starts it.
+SESSION_LEAD_MINUTES = 30
+SESSION_CHECK_INTERVAL = 60   # seconds between clock checks
+
+
+def session_guard_enabled() -> bool:
+    return _os.getenv("TRADING_SESSION_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def session_window_open(clock, lead_minutes: int = SESSION_LEAD_MINUTES) -> bool:
+    """True while the market is open, or opens within `lead_minutes` (Alpaca clock object)."""
+    from datetime import timedelta
+    if clock.is_open:
+        return True
+    return (clock.next_open - clock.timestamp) <= timedelta(minutes=lead_minutes)
+
+
+def check_session_window(data_fetcher):
+    """True/False for inside/outside the session window; None when the clock cannot be read
+    (the agent then keeps running: a broken clock must not stop a live agent)."""
+    try:
+        return session_window_open(data_fetcher.get_clock())
+    except Exception as e:
+        logger.warning("Session guard: could not read the Alpaca clock (%s) - not stopping", e)
+        return None
 
 
 def find_weakest_position(positions: list, positions_map: dict,
@@ -2194,6 +2217,14 @@ def main():
                 resolve_backend("trading"), _hot_cap)
 
     data_fetcher    = AlpacaDataFetcher(config.alpaca)
+    session_guard   = session_guard_enabled()
+    if session_guard and check_session_window(data_fetcher) is False:
+        logger.warning(
+            "Session guard (TRADING_SESSION_ONLY): outside the trading window (opens %d min before the "
+            "bell, closes at the bell) - not starting. Unset TRADING_SESSION_ONLY to run outside it.",
+            SESSION_LEAD_MINUTES,
+        )
+        return
     massive_fetcher = MassiveIndicatorFetcher()
     earnings_cal    = EarningsCalendar()
     clinical_cal    = ClinicalCatalystCalendar()
@@ -2270,9 +2301,16 @@ def main():
 
     last_sweep = 0.0  # force immediate sweep on first iteration
     last_mini  = 0.0
+    last_session_check = time.time()
 
     while running:
         now = time.time()
+
+        if session_guard and now - last_session_check >= SESSION_CHECK_INTERVAL:
+            last_session_check = now
+            if check_session_window(data_fetcher) is False:
+                logger.warning("Session guard: market closed for the day - shutting down until the next session.")
+                break
 
         if is_trading_hours():
             # ── Full sweep (every SWEEP_INTERVAL seconds) ──────────────────────
@@ -2372,7 +2410,7 @@ def main():
             )
 
         else:
-            logger.info("Market closed -- agent paused (pre-market 10:00-15:30 CET, regular 15:30-22:00 CET, post-market 22:00-02:00 CET)")
+            logger.info("Market closed -- agent paused (sessions in US/Eastern: pre-market 04:00-09:30, regular 09:30-16:00, post-market 16:00-20:00)")
 
         if running:
             time.sleep(5)
