@@ -18,8 +18,9 @@
 #     DENIED (the topic names are no longer the only secret), iOS push relayed
 #     through ntfy.sh (the app needs this for instant notifications)
 #   - creates the admin user and an access token for the agents
-#   - adds a Caddy site block (/etc/caddy/conf.d/ntfy.caddy) -- run
-#     deploy/install_dashboard.sh first so Caddy and its Caddyfile exist
+#   - adds a Caddy site block in /etc/caddy/conf.d/ntfy.caddy and appends ONE line
+#     ("import /etc/caddy/conf.d/*.caddy") to your existing Caddyfile. Nothing else in it is
+#     touched; a backup is made and restored if Caddy rejects the result.
 #   - writes NTFY_BASE_URL and NTFY_TOKEN to /home/trader/.env_trading
 #   - restarts trading-controller. It does NOT restart trading-live or any other
 #     agent: restart them yourself (they read the new settings at start-up).
@@ -31,7 +32,6 @@ ENV_FILE="${ENV_FILE:-/home/trader/.env_trading}"
 CADDYFILE="/etc/caddy/Caddyfile"
 CADDY_DIR="/etc/caddy/conf.d"
 CADDY_SITE="$CADDY_DIR/ntfy.caddy"
-CADDY_MARKER="# managed-by: autotrading deploy/install_dashboard.sh"
 IMPORT_LINE="import /etc/caddy/conf.d/*.caddy"
 NTFY_CONF="/etc/ntfy/server.yml"
 CONF_MARKER="# managed-by: autotrading deploy/install_ntfy.sh"
@@ -56,11 +56,8 @@ done
 echo "$DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || die "invalid domain: $DOMAIN"
 echo "$ADMIN_USER" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "invalid --user (letters, digits, _ . - only)"
 [ -f "$ENV_FILE" ] || die "$ENV_FILE not found - run deploy/setup.sh first"
-command -v caddy >/dev/null 2>&1 || die "Caddy is not installed - run deploy/install_dashboard.sh first"
-[ -f "$CADDYFILE" ] || die "$CADDYFILE missing - run deploy/install_dashboard.sh first"
-if ! grep -qF "$CADDY_MARKER" "$CADDYFILE"; then
-    die "$CADDYFILE was not created by install_dashboard.sh. Add this to it yourself and re-run: '$IMPORT_LINE' plus a site block for $DOMAIN (reverse_proxy 127.0.0.1:$PORT)."
-fi
+command -v caddy >/dev/null 2>&1 || die "Caddy is not installed (it is installed by deploy/install_dashboard.sh, or apt install caddy)"
+[ -f "$CADDYFILE" ] || die "$CADDYFILE missing"
 if [ -f "$NTFY_CONF" ] && ! grep -qF "$CONF_MARKER" "$NTFY_CONF"; then
     die "$NTFY_CONF exists and was not created by this script; not overwriting it."
 fi
@@ -161,9 +158,14 @@ $DOMAIN {
 }
 SITEEOF
 if ! grep -qF "$IMPORT_LINE" "$CADDYFILE"; then
+    cp -p "$CADDYFILE" "$CADDYFILE.bak.ntfy"
     printf '\n%s\n' "$IMPORT_LINE" >> "$CADDYFILE"
 fi
-caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null || die "Caddy configuration is invalid (backup of env: $ENV_FILE.bak.ntfy)"
+if ! caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+    [ -f "$CADDYFILE.bak.ntfy" ] && cp -p "$CADDYFILE.bak.ntfy" "$CADDYFILE"
+    rm -f "$CADDY_SITE"
+    die "Caddy rejected the configuration; $CADDYFILE restored. Check: caddy validate --config $CADDYFILE --adapter caddyfile"
+fi
 systemctl reload caddy
 
 # ── Controller picks up the new server ───────────────────────────────────────
