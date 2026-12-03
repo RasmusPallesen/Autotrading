@@ -65,12 +65,13 @@ INSIDER_CACHE_TTL_HOURS  = int(os.getenv("INSIDER_CACHE_TTL_HOURS", "4"))
 
 
 def is_market_open() -> bool:
-    """Returns True if NYSE is currently open (Mon-Fri 13:30-20:00 UTC)."""
+    """True during the NYSE regular session, Mon-Fri 09:30-16:00 US/Eastern (DST-aware)."""
     from datetime import time as _dtime
-    now = datetime.now(timezone.utc)
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("America/New_York"))
     if now.weekday() >= 5:
         return False
-    return _dtime(13, 30) <= now.time() <= _dtime(20, 0)
+    return _dtime(9, 30) <= now.time() <= _dtime(16, 0)
 
 
 # ── Earnings calendar cache ────────────────────────────────────────────────────
@@ -459,6 +460,7 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
                     sources_used=1,
                     ttl_hours=sig.ttl_hours,
                     signal_type="TECHNICAL",
+                    protect_existing=True,
                 )
                 # Also add as ResearchItem for Claude context in next cycle
                 intraday_items.append(ResearchItem(
@@ -534,7 +536,7 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
             breakout_signals = breakout_screener.scan(
                 symbols=all_symbols,
                 bars_1min=bars_1min,
-                research_signals={s: research_signals.get(s, {}) for s in all_symbols},
+                research_signals={s: (research_signals_map or {}).get(s, {}) for s in all_symbols},
                 alpaca_config=alpaca_config,
             )
 
@@ -590,6 +592,7 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
                     sources_used=1,
                     ttl_hours=sig.ttl_hours,
                     signal_type="MOMENTUM",
+                    protect_existing=True,
                 )
                 momentum_items.append(ResearchItem(
                     source="momentum_monitor",
@@ -640,6 +643,7 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
                     sources_used=1,
                     ttl_hours=48,
                     signal_type="CATALYST",
+                    protect_existing=True,
                 )
                 logger.info("[IPO] %s (%s) — expected %s, price %s", name, sym, ipo_date, price_range)
                 ipo_count += 1
@@ -714,6 +718,12 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
             r.symbol, r.overall_sentiment, r.conviction * 100,
             r.recommended_action, r.summary[:300],
         )
+        if getattr(r, "from_cache", False) and store.get_signal(r.symbol):
+            # Unchanged verdict and a signal is still active: re-writing would only refresh its
+            # timestamp/TTL (so one LLM verdict lived for hours and looked like new evidence) and
+            # would delete any fresher news/technical signal written in between.
+            logger.info("[%s] cached verdict unchanged -- existing signal kept", r.symbol)
+            continue
         store.write_signal(
             symbol=r.symbol,
             sentiment=r.overall_sentiment,
@@ -734,7 +744,7 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
     logger.info("=== Research cycle complete ===")
 
 
-def run_fast_intraday_cycle(intraday_monitor, store, universe_candidates, research_signals_map):
+def run_fast_intraday_cycle(intraday_monitor, store, universe_candidates, research_signals_map, alpaca_config=None):
     """
     Fast 3-minute cycle for high-velocity momentum detection.
     Only runs intraday monitor (no SEC filings, no insider trades, no Claude analysis).
@@ -759,9 +769,16 @@ def run_fast_intraday_cycle(intraday_monitor, store, universe_candidates, resear
     )
 
     try:
+        bars_1min = {}
+        if alpaca_config:
+            from data.alpaca_fetcher import AlpacaDataFetcher
+            bars_1min = AlpacaDataFetcher(alpaca_config).get_bars(
+                symbols=intraday_symbols, lookback_bars=60, timeframe="1Min",
+            )
         signals = intraday_monitor.scan(
             symbols=intraday_symbols,
-            existing_research=research_signals_map or {},
+            bars_1min=bars_1min,
+            research_signals=research_signals_map or {},
         )
 
         if signals:
@@ -782,6 +799,7 @@ def run_fast_intraday_cycle(intraday_monitor, store, universe_candidates, resear
                     sources_used=1,
                     ttl_hours=sig.ttl_hours,
                     signal_type="TECHNICAL",
+                    protect_existing=True,
                 )
                 logger.info(
                     "[%s] %s | conviction=%.0f%% | %s | price=$%.2f | chg_1h=%+.1f%%",
@@ -928,6 +946,7 @@ def main():
                                     sources_used=h.article_count,
                                     ttl_hours=1,
                                     signal_type="BREAKING_NEWS",
+                                    protect_existing=True,
                                 )
                             except Exception as we:
                                 logger.debug("[NEWS] Signal write error for %s: %s", h.symbol, we)
@@ -982,6 +1001,7 @@ def main():
                     store=store,
                     universe_candidates=_universe_candidates,
                     research_signals_map=_research_signals_map,
+                    alpaca_config=config.alpaca,
                 )
             except Exception as e:
                 logger.exception("Unhandled error in fast intraday cycle: %s", e)

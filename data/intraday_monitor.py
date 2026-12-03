@@ -112,11 +112,12 @@ class IntradaySignal:
             "No existing fundamental research — purely technical setup. "
             "Use smaller position size and tighter stop."
         )
+        rsi_part = f"RSI: {self.rsi:.1f} | " if self.rsi else ""
+        vol_part = f"Volume: {self.volume_ratio:.1f}x avg | " if self.volume_ratio else ""
         return (
             f"[INTRADAY|{self.signal_type}] {self.symbol}: {self.rationale} "
             f"Price: ${self.price:.2f} | "
-            f"RSI: {self.rsi:.1f} | " if self.rsi else ""
-            f"Volume: {self.volume_ratio:.1f}x avg | " if self.volume_ratio else ""
+            f"{rsi_part}{vol_part}"
             f"1h change: {self.price_change_1h:+.2f}%. "
             f"{fund_note}"
         )

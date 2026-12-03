@@ -165,6 +165,7 @@ class ResearchReport:
     recommended_action: str
     sources_used: int
     confidence_explanation: str
+    from_cache: bool = False   # True when this verdict was reused, not freshly analysed
 
     def is_high_conviction(self, threshold: float = 0.70) -> bool:
         return self.conviction >= threshold
@@ -232,6 +233,28 @@ class ResearchAnalyst:
             trade_store=trade_store,
         )
 
+    # Sources whose published_at is a real publication time (not "now").
+    MATERIAL_SOURCES = frozenset({"news", "sec", "sec_filing", "insider", "biopharma_catalyst"})
+
+    @classmethod
+    def _newest_material_item(cls, items, cached_at_str: str):
+        """First material item published after the cached verdict, else None."""
+        try:
+            cached_at = datetime.fromisoformat(cached_at_str)
+        except Exception:
+            return items[0] if items else None   # cannot tell: be safe and re-analyse
+        if cached_at.tzinfo is None:
+            cached_at = cached_at.replace(tzinfo=timezone.utc)
+        for i in items:
+            pub = getattr(i, "published_at", None)
+            if pub is None or getattr(i, "source", "") not in cls.MATERIAL_SOURCES:
+                continue
+            if pub.tzinfo is None:
+                pub = pub.replace(tzinfo=timezone.utc)
+            if pub > cached_at:
+                return i
+        return None
+
     def analyse(self, symbol: str, items, force_fresh: bool = False) -> ResearchReport:
         global _CACHE, _CACHE_LOADED
 
@@ -239,9 +262,14 @@ class ResearchAnalyst:
             return self._empty(symbol)
 
         key = _make_key(symbol, items)
-        if key in _CACHE:
-            entry = _CACHE[key]
-            if _is_cache_entry_fresh(entry):
+        entry = _CACHE.get(key)
+        invalidated = f"__invalidated__{symbol}" in _CACHE
+        if entry and not force_fresh and not invalidated and _is_cache_entry_fresh(entry):
+            # Reuse the verdict only if nothing material has arrived since it was made.
+            # Technical / scanner / institutional items are stamped "now" every cycle, so only
+            # sources that carry a real publication time can justify a re-analysis.
+            fresh_item = self._newest_material_item(items, entry.get("cached_at", ""))
+            if fresh_item is None:
                 logger.info(
                     "[%s] CACHE HIT (fresh) -- skipping Claude (conviction=%.0f%%, %d cached)",
                     symbol, entry.get("conviction", 0) * 100, len(_CACHE),
@@ -256,48 +284,14 @@ class ResearchAnalyst:
                     recommended_action=entry.get("recommended_action", "HOLD"),
                     sources_used=entry.get("sources_used", 0),
                     confidence_explanation=entry.get("confidence_explanation", ""),
+                    from_cache=True,
                 )
-            else:
-                logger.info(
-                    "[%s] CACHE STALE (>%dh old) -- re-analysing",
-                    symbol, ANALYSIS_CACHE_TTL_HOURS,
-                )
-        elif force_fresh:
-            logger.info(
-                "[%s] CACHE BYPASSED -- forced re-analysis (post-earnings beat/miss)",
-                symbol,
-            )
-        else:
-            # Check if any item is newer than the last cached analysis for this symbol.
-            # If nothing new has arrived, skip Claude — return the stale entry as-is
-            # rather than paying for an identical result.
-            stale_entry = _CACHE.get(key)
-            if stale_entry:
-                cached_at_str = stale_entry.get("cached_at", "")
-                try:
-                    cached_at = datetime.fromisoformat(cached_at_str)
-                    newest = max(
-                        (i.published_at for i in items if getattr(i, "published_at", None)),
-                        default=None,
-                    )
-                    if newest is None or newest <= cached_at:
-                        logger.info(
-                            "[%s] CACHE REUSE -- no new items since last analysis, skipping Claude",
-                            symbol,
-                        )
-                        return ResearchReport(
-                            symbol=symbol,
-                            overall_sentiment=stale_entry.get("overall_sentiment", "NEUTRAL"),
-                            conviction=float(stale_entry.get("conviction", 0.0)),
-                            summary=stale_entry.get("summary", ""),
-                            key_points=stale_entry.get("key_points", []),
-                            risk_factors=stale_entry.get("risk_factors", []),
-                            recommended_action=stale_entry.get("recommended_action", "HOLD"),
-                            sources_used=stale_entry.get("sources_used", 0),
-                            confidence_explanation=stale_entry.get("confidence_explanation", ""),
-                        )
-                except Exception:
-                    pass  # Date parse error — proceed with Claude call
+            logger.info("[%s] CACHE BYPASSED -- new %s item since last analysis", symbol, fresh_item.source)
+        elif force_fresh or invalidated:
+            logger.info("[%s] CACHE BYPASSED -- forced re-analysis (post-earnings beat/miss)", symbol)
+            _CACHE.pop(f"__invalidated__{symbol}", None)
+        elif entry:
+            logger.info("[%s] CACHE STALE (>%dh old) -- re-analysing", symbol, ANALYSIS_CACHE_TTL_HOURS)
 
         logger.info("[%s] Calling Claude for analysis", symbol)
 
