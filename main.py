@@ -67,7 +67,7 @@ def sell_filled(result) -> bool:
     return isinstance(result, dict) and not result.get("skipped")
 
 
-def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_map: dict) -> bool:
+def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_map: dict, atr=None) -> bool:
     """
     True when one whole share of an UNHELD symbol costs more than the largest position the risk
     manager can ever allow (the high-conviction cap, % of equity).
@@ -86,10 +86,20 @@ def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_ma
         return False
     if price <= 0 or equity <= 0:
         return False
-    return price > equity * config.risk.high_conviction_position_pct
+    ceiling = equity * config.risk.high_conviction_position_pct
+    # Risk sizing (1% of equity risked at a 2x daily-ATR stop) is usually the binding limit on a
+    # small account: UMAC was "approved" 20 times at ~$11 but one share cost more, so nothing was
+    # ever bought. Mirror RiskManager's sizing so such symbols are skipped before the Claude call.
+    try:
+        atr = float(atr) if atr else 0.0
+    except (TypeError, ValueError):
+        atr = 0.0
+    if atr > 0:
+        ceiling = min(ceiling, equity * 0.01 / (atr * 2.0) * price)
+    return price > ceiling
 
 
-def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict, price=None) -> bool:
+def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict, price=None, atr=None) -> bool:
     """
     True when asking Claude about `symbol` cannot lead to a trade, so the call is wasted tokens.
 
@@ -104,7 +114,9 @@ def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict, price=N
     """
     if symbol in positions_map:
         return False
-    if price is not None and price_exceeds_position_cap(symbol, price, portfolio, positions_map):
+    if _in_reentry_cooldown(symbol):
+        return True    # just sold / stopped out: the BUY would be refused after the Claude call anyway
+    if price is not None and price_exceeds_position_cap(symbol, price, portfolio, positions_map, atr=atr):
         return True    # one share is above any allowed position size: cannot buy, rotation does not help
     if is_market_open() and len(positions_map) >= config.risk.max_open_positions:
         return False   # rotation can free cash
@@ -112,11 +124,12 @@ def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict, price=N
     return available < MIN_TRADE_NOTIONAL
 
 
-def drop_unfundable_buys(snapshots: list, portfolio: dict, positions_map: dict) -> tuple:
+def drop_unfundable_buys(snapshots: list, portfolio: dict, positions_map: dict, atr_lookup=None) -> tuple:
     """Sweep filter: (snapshots worth asking Claude about, symbols skipped), via buy_is_unfundable()."""
     kept, skipped = [], []
     for snap in snapshots:
-        if buy_is_unfundable(snap.symbol, portfolio, positions_map, getattr(snap, "current_price", None)):
+        atr = atr_lookup(snap.symbol) if atr_lookup and snap.symbol not in positions_map else None
+        if buy_is_unfundable(snap.symbol, portfolio, positions_map, getattr(snap, "current_price", None), atr=atr):
             skipped.append(snap.symbol)
         else:
             kept.append(snap)
@@ -187,9 +200,43 @@ def _risk_atr(symbol: str, data_fetcher: AlpacaDataFetcher):
         return None
 
 
+# After ANY sale (model SELL, rotation, ...) wait before buying the symbol back. ARVN was sold at
+# a loss and bought again 13 minutes later, twice in one day; the 30-minute cooldown only covered
+# software stop-outs.
+MODEL_SELL_COOLDOWN = 3600   # 60 minutes
+_recent_sells: dict = {}     # symbol -> unix ts of the last sale by the agent
+
+
+def _mark_sold(symbol: str) -> None:
+    _recent_sells[symbol] = time.time()
+
+
 def _in_reentry_cooldown(symbol: str) -> bool:
+    now = time.time()
     ts = _recent_stopouts.get(symbol)
-    return ts is not None and (time.time() - ts) < REENTRY_COOLDOWN
+    if ts is not None and (now - ts) < REENTRY_COOLDOWN:
+        return True
+    ts = _recent_sells.get(symbol)
+    return ts is not None and (now - ts) < MODEL_SELL_COOLDOWN
+
+
+# Do not buy what has already run up today (the model was told to be careful but still wrote
+# "+10.8% daily move supports continuation"). News-driven buys keep their own, wider limit.
+CHASE_LIMIT = 0.08   # 8% above the previous close
+
+
+def chase_blocked(symbol: str, data_fetcher, limit: float = None) -> bool:
+    """True when the symbol is up at least `limit` today. Unknown move never blocks."""
+    limit = CHASE_LIMIT if limit is None else limit
+    try:
+        move = data_fetcher.get_premarket_move(symbol)
+    except Exception:
+        return False
+    if move is not None and move >= limit:
+        logger.info("[%s] BUY skipped — already +%.1f%% on the day (chase guard, limit %.0f%%)",
+                    symbol, move * 100, limit * 100)
+        return True
+    return False
 
 
 # ── Politician (STOCK Act) boost ──────────────────────────────────────────────
@@ -608,6 +655,7 @@ def execute_opportunity_sell(
         logger.warning("Opportunity sell order failed for %s", weakest["symbol"])
         return positions, positions_map
 
+    _mark_sold(weakest["symbol"])
     sold_val = float(weakest.get("market_value") or 0)
     risk.record_sale(sold_val)
     store.log_execution(
@@ -1054,7 +1102,8 @@ def run_loop(
 
     # 7b. Skip symbols we cannot buy and cannot fund by rotation: asking Claude about them can only
     # end in HOLD (or a risk-manager block), and each call costs ~5,000 subscription tokens.
-    snapshots, _unfundable = drop_unfundable_buys(snapshots, portfolio, positions_map)
+    snapshots, _unfundable = drop_unfundable_buys(
+        snapshots, portfolio, positions_map, atr_lookup=lambda sym: _risk_atr(sym, data_fetcher))
     if _unfundable:
         logger.info(
             "Skipping Claude for %d unheld symbol(s): cannot be funded or one share exceeds the position cap (cash=$%.2f, buying power=$%.2f, "
@@ -1331,6 +1380,9 @@ def run_loop(
                 )
                 continue
 
+            if chase_blocked(decision.symbol, data_fetcher):
+                continue
+
             _ext = is_extended_hours()
             result = executor.buy(
                 symbol=decision.symbol,
@@ -1391,6 +1443,7 @@ def run_loop(
                         price = float(existing.get("current_price") or existing.get("avg_entry_price", 0))
                         market_value = qty * price
                     sold_value = float(market_value)
+                    _mark_sold(decision.symbol)
                     risk.record_sale(sold_value)
                     store.log_execution(
                         order_id=result.get("order_id", ""),
@@ -1543,7 +1596,7 @@ def run_mini_loop(
 
         _atr = _risk_atr(symbol, data_fetcher) if decision.action == "BUY" else (snapshot.atr_14 if snapshot else None)
         if decision.action == "BUY" and _in_reentry_cooldown(symbol):
-            logger.info("[MINI] %s BUY skipped — re-entry cooldown after stop-out", symbol)
+            logger.info("[MINI] %s BUY skipped — re-entry cooldown after a recent sale/stop-out", symbol)
             continue
         verdict = risk.check(
             decision, portfolio, positions,
@@ -1563,6 +1616,7 @@ def run_mini_loop(
                 continue
             result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
             if sell_filled(result):
+                _mark_sold(symbol)
                 store.log_execution(
                     order_id=result.get("order_id", ""),
                     symbol=symbol,
@@ -1574,6 +1628,8 @@ def run_mini_loop(
             else:
                 logger.warning("[MINI] SELL %s not placed: %s", symbol, result)
         elif decision.action == "BUY" and symbol not in positions_map:
+            if chase_blocked(symbol, data_fetcher):
+                continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
             if isinstance(result, dict) and result.get("order_id"):
@@ -1658,7 +1714,8 @@ def _drain_hot_queue(
             positions_map = {p["symbol"]: p for p in positions}
 
             # Unheld symbol we cannot pay for (and cannot rotate into): a Claude call cannot lead to a trade
-            if buy_is_unfundable(symbol, portfolio, positions_map, bar_dict.get("close")):
+            if buy_is_unfundable(symbol, portfolio, positions_map, bar_dict.get("close"),
+                                 atr=_risk_atr(symbol, data_fetcher) if symbol not in positions_map else None):
                 logger.debug("[HOT PATH] %s skipped — cannot be funded, no rotation possible", symbol)
                 continue
 
@@ -1749,6 +1806,8 @@ def _drain_hot_queue(
                 price = data_fetcher.get_latest_price(symbol)
                 _ext = is_extended_hours()
                 if decision.action == "BUY" and symbol not in positions_map:
+                    if chase_blocked(symbol, data_fetcher):
+                        continue
                     stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
                     result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
                     if isinstance(result, dict) and result.get("order_id"):
@@ -1772,6 +1831,7 @@ def _drain_hot_queue(
                     else:
                         result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
                         if sell_filled(result):
+                            _mark_sold(symbol)
                             store.log_execution(
                                 order_id=result.get("order_id", ""),
                                 symbol=symbol,
@@ -1899,7 +1959,8 @@ def _drain_news_signals(
             continue
 
         # One share costs more than the largest position we may ever hold: a BUY ends in qty=0.
-        if price_exceeds_position_cap(symbol, snapshot.current_price, portfolio, positions_map):
+        if price_exceeds_position_cap(symbol, snapshot.current_price, portfolio, positions_map,
+                                      atr=_risk_atr(symbol, data_fetcher) if symbol not in positions_map else None):
             logger.info(
                 "[NEWS HOT] %s skipped — one share ($%.2f) exceeds the largest allowed position",
                 symbol, snapshot.current_price,
@@ -1993,6 +2054,7 @@ def _drain_news_signals(
                 replace_pending=True,
             )
             if sell_filled(result) and not hasattr(result, "is_pdt"):
+                _mark_sold(symbol)
                 store.log_execution(
                     order_id=result.get("order_id", ""), symbol=symbol, side="SELL",
                     notional=float(positions_map[symbol]["market_value"]),
