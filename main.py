@@ -511,6 +511,55 @@ def check_session_window(data_fetcher):
         return None
 
 
+def protect_unbracketed_positions(data_fetcher, executor, store) -> list:
+    """
+    Before the session-guard shutdown: give every long position without a surviving (GTC) stop a
+    protective stop-market order, because nothing watches it until the next session. Typical case:
+    a pre-market entry (limit order, no bracket) or a bracket whose DAY legs expire at the close.
+    The stop is the one set at entry; if the price is already at or below it, 3% under the market.
+    The orders are tagged (client_order_id "protect-...") and cancelled at the next start-up, when
+    the software stop-monitor takes over again. Returns a list of {symbol, stop, order_id}.
+    """
+    import math
+    out = []
+    try:
+        positions = [p for p in data_fetcher.get_positions() if p.get("side", "long") == "long"]
+    except Exception as e:
+        logger.warning("Protective stops: could not read positions: %s", e)
+        return out
+    if not positions:
+        return out
+    try:
+        entry_stops = store.get_latest_stops([p["symbol"] for p in positions])
+    except Exception:
+        entry_stops = {}
+    for p in positions:
+        sym = p["symbol"]
+        try:
+            if math.floor(abs(float(p["qty"]))) < 1:
+                logger.warning("Protective stop %s skipped - less than one whole share", sym)
+                continue
+            if executor.has_gtc_stop(sym):
+                logger.info("Protective stop %s not needed - a GTC stop is already working", sym)
+                continue
+            price = float(p.get("current_price") or 0)
+            stop = (entry_stops.get(sym) or {}).get("stop_loss")
+            if not stop:
+                stop = float(p["avg_entry_price"]) * (1 - config.risk.stop_loss_pct)
+            if price > 0 and float(stop) >= price * 0.998:
+                logger.warning("Protective stop %s: price $%.2f is already at/below its stop $%.2f - using 3%% below market",
+                               sym, price, float(stop))
+                stop = price * 0.97
+            order_id = executor.place_protective_stop(sym, p["qty"], float(stop))
+            if order_id:
+                out.append({"symbol": sym, "stop": round(float(stop), 2), "order_id": order_id})
+        except Exception as e:
+            logger.warning("Protective stop %s failed: %s", sym, e)
+    if out:
+        logger.info("Overnight protective stops placed: %s", out)
+    return out
+
+
 def find_weakest_position(positions: list, positions_map: dict,
                            research_signals: dict) -> dict | None:
     """
@@ -2232,6 +2281,10 @@ def main():
     ai_engine       = AIDecisionEngine(config.anthropic, trade_store=store)
     executor        = AlpacaExecutor(config.alpaca)
     risk            = RiskManager(config.risk)
+    try:
+        executor.cancel_protective_stops()   # yesterday's overnight stops: the stop-monitor takes over now
+    except Exception as e:
+        logger.warning("Could not cancel protective stops at start-up: %s", e)
     research_store  = ResearchStore()
     ai_engine.set_politician_provider(
         lambda sym: get_politician_activity_cached(research_store).get(sym)
@@ -2310,6 +2363,10 @@ def main():
             last_session_check = now
             if check_session_window(data_fetcher) is False:
                 logger.warning("Session guard: market closed for the day - shutting down until the next session.")
+                try:
+                    protect_unbracketed_positions(data_fetcher, executor, store)
+                except Exception as e:
+                    logger.warning("Protective stops failed: %s", e)
                 break
 
         if is_trading_hours():
