@@ -297,6 +297,35 @@ class TradeStore:
         return self._fetchall(
             "SELECT * FROM executions ORDER BY id DESC LIMIT %s", (limit,))
 
+    def get_symbol_history(self, symbol: str, held: bool = False) -> dict:
+        """
+        Memory for the decision model: the last few decisions on this symbol and, for a held
+        position, when it was entered and why. Each model call is otherwise stateless, so the
+        same symbol could flip BUY/SELL between loops with no sense of how long it was held.
+        """
+        out = {"recent": [], "entry_ts": None, "entry_rationale": None, "entry_confidence": None}
+        try:
+            rows = self._fetchall(
+                "SELECT ts, action, confidence, approved FROM decisions "
+                "WHERE symbol = %s ORDER BY id DESC LIMIT 4", (symbol,))
+            out["recent"] = [dict(r) for r in rows]
+            if held:
+                rows = self._fetchall(
+                    "SELECT ts FROM executions WHERE symbol = %s AND side = 'BUY' AND id > "
+                    "COALESCE((SELECT MAX(id) FROM executions WHERE symbol = %s AND side = 'SELL'), 0) "
+                    "ORDER BY id ASC LIMIT 1", (symbol, symbol))
+                if rows:
+                    out["entry_ts"] = rows[0].get("ts")
+                rows = self._fetchall(
+                    "SELECT rationale, confidence FROM decisions "
+                    "WHERE symbol = %s AND action = 'BUY' AND approved = 1 ORDER BY id DESC LIMIT 1", (symbol,))
+                if rows:
+                    out["entry_rationale"] = rows[0].get("rationale")
+                    out["entry_confidence"] = rows[0].get("confidence")
+        except Exception as e:
+            logger.debug("get_symbol_history(%s) failed: %s", symbol, e)
+        return out
+
     def bought_today(self, symbol: str) -> bool:
         """Return True if a BUY for this symbol was logged today (UTC). Used to avoid PDT violations."""
         today = datetime.now(timezone.utc).date().isoformat()

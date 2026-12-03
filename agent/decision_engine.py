@@ -7,10 +7,12 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import List, Literal, Optional
 
 from llm import LLMClient, LLMError
 
+from signals.daily_context import daily_context_lines
 from signals.technical import SignalSnapshot
 
 logger = logging.getLogger(__name__)
@@ -75,7 +77,8 @@ SELL signal patterns:
 
 HOLD criteria:
 - RSI 45-55, price near VWAP, volume near average AND no research support = no clear direction → HOLD
-- Conflicting signals: favour the signal aligned with EMA-50 trend direction; HOLD only if BOTH trend AND momentum are ambiguous
+- The DAILY CONTEXT block (if present) is the real trend: the 1-minute EMA-50 is only a ~50-minute average. Prefer entries with the daily trend and be cautious buying a stock that already moved sharply today or sits at the top of its range
+- Conflicting signals: favour the signal aligned with the daily trend (else EMA-50); HOLD only if BOTH trend AND momentum are ambiguous
 - Research conviction < 0.50 AND weak technicals (RSI 45-55, below VWAP) → HOLD
 
 Research signal context (if a research signal is provided):
@@ -121,7 +124,7 @@ JSON format:
 
 Decision rules:
 - confidence reflects genuine signal strength; never inflate above 0.9
-- for preferred sectors (AI_CHIPS through DRONE), apply up to +0.05 confidence boost
+- do NOT add a sector confidence boost yourself; the system applies it afterwards
 - only return BUY/SELL if confidence ≥ {min_confidence:.2f}; return HOLD if signals are mixed or unclear
 - urgency HIGH: strong immediate signal (breakout with volume, sharp VWAP reclaim)
 - urgency MEDIUM: clear directional signal, no immediate time pressure
@@ -184,6 +187,26 @@ class TradeDecision:
         )
 
 
+def _age_text(ts) -> str:
+    """'23 min' / '5.2 h' / '3.1 d' for a datetime or ISO string, or '' when unknown."""
+    if not ts:
+        return ""
+    try:
+        if isinstance(ts, str):
+            ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        minutes = (datetime.now(timezone.utc) - ts).total_seconds() / 60
+    except Exception:
+        return ""
+    minutes = max(minutes, 0.0)
+    if minutes < 90:
+        return f"{minutes:.0f} min"
+    if minutes < 48 * 60:
+        return f"{minutes / 60:.1f} h"
+    return f"{minutes / 1440:.1f} d"
+
+
 class AIDecisionEngine:
     """Uses Claude to make trade decisions based on technical signal snapshots."""
 
@@ -206,9 +229,80 @@ class AIDecisionEngine:
         # Optional callable symbol -> politician-activity dict (or None). Set by main.py
         # so every decide() path gets the context without changing call sites.
         self._politician_provider = None
+        # Same pattern for the other context the sweep/hot/mini/news paths do not pass explicitly:
+        # market regime () -> (mode, reason) and per-symbol history (symbol, held) -> dict.
+        self._regime_provider = None
+        self._history_provider = None
+        self._daily_provider = None   # (symbol) -> (symbol_ctx, spy_ctx) from signals.daily_context
+
+    def set_daily_provider(self, provider) -> None:
+        self._daily_provider = provider
+
+    def _daily_prompt_lines(self, symbol: str, price: float) -> list:
+        if not self._daily_provider:
+            return []
+        try:
+            ctx, spy = self._daily_provider(symbol)
+            return daily_context_lines(ctx, price, spy)
+        except Exception:
+            return []
 
     def set_politician_provider(self, provider) -> None:
         self._politician_provider = provider
+
+    def set_regime_provider(self, provider) -> None:
+        self._regime_provider = provider
+
+    def set_history_provider(self, provider) -> None:
+        self._history_provider = provider
+
+    def _regime_prompt_lines(self) -> list:
+        if not self._regime_provider:
+            return []
+        try:
+            mode, reason = self._regime_provider()
+        except Exception:
+            return []
+        if not mode or mode == "OK":
+            return ["", "=== MARKET REGIME ===", "OK - SPY/QQQ trend and VIX do not restrict new buys."]
+        return [
+            "", "=== MARKET REGIME ===",
+            f"{mode}: {reason}",
+            "New BUYs are restricted or blocked in this regime - only recommend BUY with strong, confirmed signals.",
+        ]
+
+    def _history_prompt_lines(self, symbol: str, held: bool) -> list:
+        if not self._history_provider:
+            return []
+        try:
+            h = self._history_provider(symbol, held)
+        except Exception:
+            return []
+        if not h:
+            return []
+        lines = []
+        if held and h.get("entry_ts"):
+            held_for = _age_text(h["entry_ts"])
+            if held_for:
+                lines.append(f"Held for: {held_for} (target holding period is 1-3 days)")
+            if h.get("entry_rationale"):
+                conf = h.get("entry_confidence")
+                lines.append(
+                    f"Entry thesis{f' (confidence {float(conf):.2f})' if conf else ''}: "
+                    f"{str(h['entry_rationale'])[:300]}"
+                )
+        recent = h.get("recent") or []
+        if recent:
+            parts = []
+            for r in recent:
+                age = _age_text(r.get("ts"))
+                tag = "" if r.get("action") == "HOLD" or r.get("approved") in (1, True) else " (blocked)"
+                conf = r.get("confidence")
+                parts.append(f"{r.get('action')} {float(conf):.2f}{tag}" + (f" {age} ago" if age else "")
+                             if conf is not None else f"{r.get('action')}{tag}" + (f" {age} ago" if age else ""))
+            lines.append("Your recent decisions on this symbol (newest first): " + "; ".join(parts)
+                         + ". Avoid flip-flopping without new information.")
+        return (["", "=== SYMBOL HISTORY ==="] + lines) if lines else []
 
     def _politician_prompt_lines(self, symbol: str) -> list:
         """Prompt lines describing recent (delayed) politician trades, or []."""
@@ -263,7 +357,7 @@ class AIDecisionEngine:
             decision = self._parse_response(result.text, snapshot.symbol)
 
             # Apply sector bias boost for preferred sectors
-            if decision.sector in PREFERRED_SECTORS and decision.action != "HOLD":
+            if decision.sector in PREFERRED_SECTORS and decision.action == "BUY":
                 original = decision.confidence
                 decision.confidence = min(decision.confidence + sector_bias_boost, 0.95)
                 if decision.confidence != original:
@@ -310,7 +404,7 @@ class AIDecisionEngine:
     def _build_prompt(self, snapshot, portfolio_context, existing_position, research_signal=None, massive_indicator=None, earnings_event=None):
         sector = SECTOR_MAP.get(snapshot.symbol, "GENERAL")  # Unknown scanner discoveries default to GENERAL
         sector_note = (
-            f"\nSector: {sector} — this is a PREFERRED sector, apply confidence boost if signals support it."
+            f"\nSector: {sector} — this is a PREFERRED sector (the system adds a small confidence boost afterwards; do not add one yourself)."
             if sector in PREFERRED_SECTORS
             else f"\nSector: {sector} — general market stock, standard analysis applies."
         )
@@ -341,6 +435,9 @@ class AIDecisionEngine:
             ]
         else:
             lines.append("\nNo existing position.")
+        lines += self._daily_prompt_lines(snapshot.symbol, snapshot.current_price)
+        lines += self._history_prompt_lines(snapshot.symbol, bool(existing_position))
+        lines += self._regime_prompt_lines()
 
         # Inject Massive end-of-day indicators if available
         if massive_indicator:
@@ -381,6 +478,17 @@ class AIDecisionEngine:
                 "=== RESEARCH SIGNAL ===",
                 f"Conviction: {conv:.0%}  |  Sentiment: {sentiment}  |  Recommended: {action}  |  Type: {sig_type}",
             ]
+            age = _age_text(research_signal.get("ts"))
+            catalyst = research_signal.get("catalyst_type")
+            meta = []
+            if age:
+                meta.append(f"written {age} ago (news edge fades quickly: discount old news, and check whether "
+                            f"the price has already moved)" if sig_type in ("NEWS_SENTIMENT", "BREAKING_NEWS")
+                            else f"written {age} ago")
+            if catalyst:
+                meta.append(f"catalyst: {catalyst}")
+            if meta:
+                lines.append("Signal " + "; ".join(meta))
             if summary:
                 lines.append(f"Summary: {summary}")
             if key_points:
