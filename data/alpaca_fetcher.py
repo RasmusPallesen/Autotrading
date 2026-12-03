@@ -20,6 +20,11 @@ class AlpacaDataFetcher:
             from alpaca.data.historical import StockHistoricalDataClient
             from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
             from alpaca.trading.client import TradingClient
+            try:
+                from alpaca.common.enums import Sort
+            except ImportError:  # older alpaca-py
+                from alpaca.data.enums import Sort
+            self._Sort = Sort
             self._StockBarsRequest = StockBarsRequest
             self._StockLatestTradeRequest = StockLatestTradeRequest
             self.data_client = StockHistoricalDataClient(
@@ -74,6 +79,11 @@ class AlpacaDataFetcher:
                     end=end,
                     limit=lookback_bars,
                     feed="iex",
+                    # Alpaca returns bars ascending from `start`, and `limit` cuts
+                    # from that end. Without DESC we got the OLDEST bars in the
+                    # window (days old), not the latest. Ask newest-first; the
+                    # frame is sorted ascending again below.
+                    sort=self._Sort.DESC,
                 )
                 bars = self.data_client.get_stock_bars(request)
                 data = bars.data if hasattr(bars, "data") else bars
