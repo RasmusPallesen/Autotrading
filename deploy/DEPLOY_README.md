@@ -309,6 +309,8 @@ the window exits immediately; run `--disable` first if you want to run it outsid
 `update.sh --restart` restarts `trading-live` only while it is running, so an update at night simply lets
 the 09:00 timer start the new code.
 
-**Trade-off:** while the agent is down there is no software stop-monitor and no extended-hours exit.
-Regular-hours entries carry a broker bracket; a position opened pre-market (09:00-09:30 ET, limit order,
-no bracket) has no stop until the next session.
+**Overnight protection:** while the agent is down there is no software stop-monitor. At the close it
+therefore places a GTC stop-market order (`client_order_id` starting `protect-`) on every long position that
+has no working GTC stop (pre-market entries have no bracket; bracket legs may expire with the day). The next
+start-up cancels these orders and the stop-monitor takes over again. A gap below the stop fills at the open.
+Check what it did with `journalctl -u trading-live | grep -i protective`.

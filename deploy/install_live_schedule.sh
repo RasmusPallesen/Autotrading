@@ -20,9 +20,12 @@
 #
 # Idempotent. Never starts or stops trading-live itself and never touches other units.
 #
-# IMPORTANT trade-off: while the agent is not running there is no software stop-monitor and no
-# extended-hours exit. Positions opened in regular hours carry a broker-side bracket; a position
-# opened PRE-market (09:00-09:30 ET, limit order, no bracket) has no stop overnight.
+# Overnight protection: while the agent is not running there is no software stop-monitor and no
+# extended-hours exit. So when the agent shuts down at the close it places a GTC stop-market order
+# (client_order_id "protect-...") on every long position that has no working GTC stop (pre-market
+# entries, bracket legs that expire with the day). Next start-up cancels those orders and the
+# stop-monitor takes over again. Stops trigger in regular hours only; a gap through the stop fills
+# at the open.
 # =============================================================================
 
 set -euo pipefail

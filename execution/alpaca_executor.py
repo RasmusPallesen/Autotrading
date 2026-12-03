@@ -76,12 +76,13 @@ class AlpacaExecutor:
             from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass
             from alpaca.trading.requests import (
                 MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
-                StopLossRequest, TakeProfitRequest,
+                StopLossRequest, TakeProfitRequest, StopOrderRequest,
             )
             self._OrderSide = OrderSide
             self._TimeInForce = TimeInForce
             self._OrderClass = OrderClass
             self._MarketOrderRequest = MarketOrderRequest
+            self._StopOrderRequest = StopOrderRequest
             self._LimitOrderRequest = LimitOrderRequest
             self._StopLossRequest = StopLossRequest
             self._TakeProfitRequest = TakeProfitRequest
@@ -401,6 +402,71 @@ class AlpacaExecutor:
                 return error
             logger.error("Failed to place SELL for %s: %s", symbol, e)
             return None
+
+    # ── Protective overnight stops ────────────────────────────────────────────
+    PROTECT_PREFIX = "protect-"
+
+    @staticmethod
+    def _enum_value(x) -> str:
+        return str(getattr(x, "value", x) or "").lower()
+
+    def has_gtc_stop(self, symbol: str) -> bool:
+        """True when an open GTC stop order already protects `symbol` (e.g. a bracket stop leg that
+        survives the session). DAY legs expire at the close and do not count."""
+        orders = self.client.get_orders(
+            self._GetOrdersRequest(status=self._QueryOrderStatus.OPEN, symbols=[symbol])
+        )
+        for o in orders:
+            kind = self._enum_value(getattr(o, "order_type", None) or getattr(o, "type", None))
+            tif = self._enum_value(getattr(o, "time_in_force", None))
+            if kind in ("stop", "stop_limit", "trailing_stop") and tif == "gtc":
+                return True
+        return False
+
+    def place_protective_stop(self, symbol: str, qty: float, stop_price: float):
+        """GTC stop-market SELL for the whole shares of a position. Any other open order for the
+        symbol (expiring DAY bracket legs) is cancelled first, otherwise the shares are 'held for
+        orders' and the stop would be rejected. Returns the order id, or None."""
+        import math
+        whole = math.floor(abs(float(qty)))
+        if whole < 1:
+            logger.warning("Protective stop %s skipped - position %.4f is less than one whole share", symbol, qty)
+            return None
+        try:
+            self.cancel_orders_for_symbol(symbol)
+            from datetime import datetime, timezone
+            cid = f"{self.PROTECT_PREFIX}{symbol}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+            order = self.client.submit_order(self._StopOrderRequest(
+                symbol=symbol, qty=whole, side=self._OrderSide.SELL,
+                time_in_force=self._TimeInForce.GTC, stop_price=round(float(stop_price), 2),
+                client_order_id=cid,
+            ))
+            logger.info("PROTECTIVE STOP %s | qty=%d | stop=$%.2f | GTC | order_id=%s", symbol, whole, stop_price, order.id)
+            return str(order.id)
+        except Exception as e:
+            logger.warning("Protective stop for %s failed: %s", symbol, e)
+            return None
+
+    def cancel_protective_stops(self) -> int:
+        """Cancel every open order this agent placed as an overnight protective stop."""
+        try:
+            open_orders = self.client.get_orders(
+                self._GetOrdersRequest(status=self._QueryOrderStatus.OPEN)
+            )
+        except Exception as e:
+            logger.warning("Could not list open orders to cancel protective stops: %s", e)
+            return 0
+        n = 0
+        for o in open_orders:
+            if str(getattr(o, "client_order_id", "") or "").startswith(self.PROTECT_PREFIX):
+                try:
+                    self.client.cancel_order_by_id(o.id)
+                    n += 1
+                except Exception as e:
+                    logger.warning("Failed to cancel protective stop %s: %s", o.id, e)
+        if n:
+            logger.info("Cancelled %d overnight protective stop(s) at start-up", n)
+        return n
 
     def cancel_orders_for_symbol(self, symbol: str) -> int:
         """Cancel all OPEN orders for a single symbol. Returns count attempted."""
