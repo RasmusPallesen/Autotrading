@@ -267,3 +267,25 @@ Notes:
 - The `trader` user has no sudo access by default
 - Live trading service does NOT auto-restart (requires manual start for safety)
 - Never commit secrets to GitHub — they live only in `.env_trading` on the VM
+
+
+## Self-hosted ntfy (no message quota)
+
+ntfy.sh allows ~250 messages per day per IP. When it is used up, every publish returns
+`HTTP 429 daily message quota reached`: the agents' notifications and the replies to your
+iPhone commands are silently dropped (commands still arrive, replies do not).
+
+```bash
+# 1. DNS: A record  ntfy.hookup.dk -> the server's IPv4
+# 2. Caddy must exist (deploy/install_dashboard.sh), then:
+sudo bash deploy/install_ntfy.sh --domain ntfy.hookup.dk --user rasmus
+```
+
+The script installs ntfy behind Caddy, denies anonymous access, creates the login and an access
+token, writes `NTFY_BASE_URL` / `NTFY_TOKEN` to `.env_trading`, and restarts only
+`trading-controller`. Restart `trading-live` yourself when you are ready.
+On the phone: ntfy app -> Settings -> default server `https://ntfy.hookup.dk`, add the user, and
+subscribe to both topics again on that server. Shortcuts that publish commands must use the new
+URL and login.
+
+Note: the `trading-controller` unit starts `agent_controller.py`, not `agent_controller_linux.py`.

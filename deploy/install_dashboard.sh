@@ -154,7 +154,7 @@ SVCEOF
 
 # ── Caddy ────────────────────────────────────────────────────────────────────
 echo "Writing $CADDYFILE..."
-mkdir -p /etc/caddy
+mkdir -p /etc/caddy /etc/caddy/conf.d
 {
     echo "$MARKER"
     if [ -n "$EMAIL" ]; then
@@ -170,6 +170,9 @@ mkdir -p /etc/caddy
     echo "    }"
     echo "    reverse_proxy 127.0.0.1:$PORT"
     echo "}"
+    # Other managed sites (e.g. deploy/install_ntfy.sh -> ntfy.caddy) live in conf.d.
+    echo ""
+    echo "import /etc/caddy/conf.d/*.caddy"
 } > "$CADDYFILE"
 chmod 640 "$CADDYFILE"
 chown root:caddy "$CADDYFILE" 2>/dev/null || true

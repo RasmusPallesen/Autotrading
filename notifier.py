@@ -76,6 +76,9 @@ def _send(
         "Tags":     ",".join(tags or []),
         "Content-Type": "text/plain; charset=utf-8",
     }
+    token = os.getenv("NTFY_TOKEN", "").strip()    # access token of a self-hosted ntfy server
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     try:
         resp = requests.post(url, data=message.encode("utf-8"),
