@@ -151,9 +151,11 @@ rm -f "$ENV_FILE.new"
 # ── Caddy: site block in conf.d, imported by the managed Caddyfile ───────────
 echo "Configuring Caddy..."
 mkdir -p "$CADDY_DIR"
+mkdir -p /etc/caddy/ntfy-extra     # optional extras (e.g. the log viewer, deploy/install_logviewer.sh)
 cat > "$CADDY_SITE" << SITEEOF
 $CONF_MARKER
 $DOMAIN {
+    import /etc/caddy/ntfy-extra/*.conf
     reverse_proxy 127.0.0.1:$PORT
 }
 SITEEOF

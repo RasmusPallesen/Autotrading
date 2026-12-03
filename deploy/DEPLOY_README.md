@@ -314,3 +314,20 @@ therefore places a GTC stop-market order (`client_order_id` starting `protect-`)
 has no working GTC stop (pre-market entries have no bracket; bracket legs may expire with the day). The next
 start-up cancels these orders and the stop-monitor takes over again. A gap below the stop fills at the open.
 Check what it did with `journalctl -u trading-live | grep -i protective`.
+
+## Agent logs on the web (`https://ntfy.hookup.dk/logs/`)
+
+A read-only page with the logs of the agents (live trading, research, news, controller, paper):
+tabs with run status and 24 h warning/error counts, level filter, quick filters (Trades / Blocked /
+Decisions), search (`buy|sell` = either word), time window, live tail, wrap and download. Works on a phone.
+
+```bash
+# needs deploy/install_ntfy.sh first
+sudo bash deploy/install_logviewer.sh --domain ntfy.hookup.dk --user logs
+```
+
+It installs the `trading-logviewer` service (user `trader`, 127.0.0.1:8765, may read the systemd journal
+only) and adds `/logs*` to the ntfy site in Caddy behind HTTPS and basic auth; ntfy keeps working on every
+other path. Only the listed units can be read, secrets (API keys, tokens, passwords, database URLs) are
+masked in every line, and log text is never rendered as HTML. Remove with `install_logviewer.sh --disable`.
+Run `update.sh --restart` after code changes (it restarts the viewer if it runs).
