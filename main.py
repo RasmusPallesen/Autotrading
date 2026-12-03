@@ -2130,6 +2130,8 @@ def main():
     ai_engine.set_politician_provider(
         lambda sym: get_politician_activity_cached(research_store).get(sym)
     )
+    ai_engine.set_regime_provider(lambda: _regime_cache[:2])
+    ai_engine.set_history_provider(lambda sym, held: store.get_symbol_history(sym, held=held))
 
     # Live bar stream (WebSocket) — pre-populates bar buffers so the trading
     # loop can read fresh data without REST calls, and fires hot-path evals.

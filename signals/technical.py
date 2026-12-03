@@ -47,6 +47,13 @@ class SignalSnapshot:
     # Derived signals
     signals: Dict[str, str] = field(default_factory=dict)
 
+    # Context the model needs to judge how far to trust the numbers above
+    vwap: Optional[float] = None               # volume-weighted price of today's bars
+    bars_used: Optional[int] = None
+    bar_minutes: Optional[float] = None        # typical spacing of the bars (1 = 1-minute, 1440 = daily)
+    last_bar_age_min: Optional[float] = None   # how old the newest bar is
+    change_lookback_bars: Optional[int] = None
+
     def to_prompt_text(self) -> str:
         """Formats snapshot as concise text for the AI prompt."""
         lines = [
@@ -66,9 +73,38 @@ class SignalSnapshot:
             f"ATR(14): {self.atr_14:.4f}" if self.atr_14 else "ATR: N/A",
             f"Volume ratio: {self.volume_ratio:.2f}x" if self.volume_ratio else "Volume: N/A",
         ]
+        if self.vwap:
+            dev = (self.current_price - self.vwap) / self.vwap * 100
+            lines.append(f"VWAP (today's bars): {self.vwap:.4f} | price is {abs(dev):.2f}% {'above' if dev >= 0 else 'below'} VWAP")
+        else:
+            lines.append("VWAP: N/A (too few bars with volume today)")
+        data_note = self.data_quality_note()
+        if data_note:
+            lines.append(data_note)
         if self.signals:
             lines.append("Derived signals: " + ", ".join(f"{k}={v}" for k, v in self.signals.items()))
         return "\n".join(lines)
+
+
+    def data_quality_note(self) -> str:
+        """One line telling the model what kind of bars these numbers come from."""
+        if not self.bars_used:
+            return ""
+        daily = bool(self.bar_minutes and self.bar_minutes >= 600)
+        if daily:
+            return (f"Data: {self.bars_used} DAILY bars (pre-market fallback) - 'change' covers "
+                    f"{self.change_lookback_bars or '?'} days; RSI/EMAs are daily, not intraday.")
+        if self.bar_minutes:
+            note = (f"Data: {self.bars_used} bars of ~{self.bar_minutes:.0f} min (IEX feed only: volume is a small "
+                    f"share of the market, so volume ratios are noisy; EMA50 is a short {self.bars_used}-bar "
+                    f"average, not a daily trend).")
+        else:
+            note = f"Data: {self.bars_used} bars (IEX feed)."
+        if self.last_bar_age_min is not None:
+            note += f" Newest bar is {self.last_bar_age_min:.0f} min old."
+            if self.last_bar_age_min > 10:
+                note += " STALE - treat price-based signals with caution."
+        return note
 
 
 def _safe(series: pd.Series, idx: int = -1) -> Optional[float]:
@@ -88,6 +124,33 @@ def _bb_col(bb: pd.DataFrame, prefix: str) -> Optional[float]:
     if not matches:
         return None
     return _safe(bb[matches[0]])
+
+
+def _session_context(df: pd.DataFrame):
+    """(session VWAP | None, typical bar spacing in minutes | None, newest-bar age in minutes | None)."""
+    try:
+        from datetime import datetime, timezone
+        idx = df.index
+        if not isinstance(idx, pd.DatetimeIndex) or len(idx) < 2:
+            return None, None, None
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC")
+        spacing = float(pd.Series(idx).diff().dropna().median().total_seconds() / 60)
+        age = (datetime.now(timezone.utc) - idx[-1].to_pydatetime()).total_seconds() / 60
+        vwap = None
+        if spacing < 600:   # intraday bars only; a VWAP over daily bars would mean nothing
+            et = idx.tz_convert("America/New_York")
+            today = et[-1].date()
+            mask = [d == today for d in et.date]
+            sub = df[mask]
+            if len(sub) >= 3:
+                typical = (sub["high"] + sub["low"] + sub["close"]) / 3.0
+                vol = sub["volume"].astype(float)
+                if vol.sum() > 0:
+                    vwap = float((typical * vol).sum() / vol.sum())
+        return vwap, spacing, max(age, 0.0)
+    except Exception:
+        return None, None, None
 
 
 def compute_signals(symbol: str, df: pd.DataFrame) -> Optional[SignalSnapshot]:
@@ -177,6 +240,8 @@ def compute_signals(symbol: str, df: pd.DataFrame) -> Optional[SignalSnapshot]:
     if vol_ratio and vol_ratio > 1.5:
         signals["VOLUME"] = f"ELEVATED({vol_ratio:.1f}x)"
 
+    vwap_val, bar_minutes, last_age = _session_context(df)
+
     return SignalSnapshot(
         symbol=symbol,
         current_price=current_price,
@@ -199,4 +264,9 @@ def compute_signals(symbol: str, df: pd.DataFrame) -> Optional[SignalSnapshot]:
         volume_sma_20=vol_sma_val,
         volume_ratio=vol_ratio,
         signals=signals,
+        vwap=vwap_val,
+        bars_used=len(df),
+        bar_minutes=bar_minutes,
+        last_bar_age_min=last_age,
+        change_lookback_bars=lookback,
     )
