@@ -331,3 +331,25 @@ only) and adds `/logs*` to the ntfy site in Caddy behind HTTPS and basic auth; n
 other path. Only the listed units can be read, secrets (API keys, tokens, passwords, database URLs) are
 masked in every line, and log text is never rendered as HTML. Remove with `install_logviewer.sh --disable`.
 Run `update.sh --restart` after code changes (it restarts the viewer if it runs).
+
+## External performance page (`https://trader.hookup.dk`)
+
+A static, classic-finance styled page that presents what the three agents do and how the live account
+has performed (indexed return vs S&P 500, drawdown, volatility, monthly returns, activity counters, the
+risk framework). Built for outside readers.
+
+```bash
+# DNS: A record trader.hookup.dk -> server IPv4, then ONE of:
+sudo bash deploy/install_trader_site.sh --domain trader.hookup.dk --private --user viewer   # password-protected
+sudo bash deploy/install_trader_site.sh --domain trader.hookup.dk --public                  # open to everyone
+```
+
+- **Privacy:** `trader-site-data.timer` (every 30 min) runs `trader_site/build_data.py`, which writes
+  `/var/www/trader/data.json` with aggregates only (no symbols, positions, orders or keys; absolute account
+  size only if `TRADER_SITE_SHOW_EQUITY=1`). The web server serves static files and never touches the
+  database or the broker.
+- **Numbers:** returns come from the broker's daily equity history, time-weighted so deposits/withdrawals
+  are not shown as performance (if the broker returns no cash-flow data the page says so). The `executions`
+  table is deliberately not used (intended notionals, not fills).
+- `update.sh` refreshes the static files; `install_trader_site.sh --disable` removes the site.
+- **Review the copy and disclosures (`trader_site/static/index.html`) before using `--public`.**
