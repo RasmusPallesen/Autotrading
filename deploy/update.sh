@@ -45,6 +45,7 @@ if [ "$RESTART" = "--restart" ]; then
     systemctl restart trading-controller || true
     systemctl is-active --quiet trading-news && systemctl restart trading-news || true
     systemctl is-active --quiet trading-dashboard && systemctl restart trading-dashboard || true
+    systemctl is-active --quiet trading-logviewer && systemctl restart trading-logviewer || true
     # Paper/live: only restart if currently running (never start a stopped agent)
     systemctl is-active --quiet trading-paper && systemctl restart trading-paper || true
     if [ "$RESTART_LIVE" -eq 1 ]; then

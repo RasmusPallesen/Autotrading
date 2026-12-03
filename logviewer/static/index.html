@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="dark light">
+<title>Agent logs</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true">▤</span><h1>Agent logs</h1></div>
+  <div class="conn" id="conn" title="Live connection"><span class="dot"></span><span id="connText">idle</span></div>
+</header>
+
+<nav class="tabs" id="tabs" aria-label="Agents"></nav>
+
+<section class="bar" aria-label="Filters">
+  <div class="seg" id="levels" role="group" aria-label="Level">
+    <button data-level="DEBUG" class="on">All</button>
+    <button data-level="WARNING">Warnings+</button>
+    <button data-level="ERROR">Errors</button>
+  </div>
+  <div class="chips" id="quick" role="group" aria-label="Quick filters">
+    <button data-q="buy|sell|protective|order_id|stop-monitor|rotation">Trades</button>
+    <button data-q="blocked|skipped|cooldown|chase|kill switch">Blocked</button>
+    <button data-q="[news hot]|[hot path]|[mini]|[sweep]">Decisions</button>
+  </div>
+  <input id="search" type="search" placeholder="Search (a|b = either)" autocomplete="off" spellcheck="false" aria-label="Search">
+  <select id="since" aria-label="Time window">
+    <option value="">Latest</option>
+    <option value="15m">Last 15 min</option>
+    <option value="1h">Last hour</option>
+    <option value="6h">Last 6 h</option>
+    <option value="24h">Last 24 h</option>
+    <option value="3d">Last 3 days</option>
+  </select>
+  <select id="count" aria-label="Lines">
+    <option value="200">200 lines</option>
+    <option value="500" selected>500 lines</option>
+    <option value="1500">1500 lines</option>
+    <option value="3000">3000 lines</option>
+  </select>
+</section>
+
+<section class="actions">
+  <button id="live" class="primary" aria-pressed="false">● Live</button>
+  <button id="refresh">Refresh</button>
+  <button id="wrap" aria-pressed="false">Wrap</button>
+  <button id="download">Download</button>
+  <span class="meta" id="meta"></span>
+</section>
+
+<main id="log" class="log" tabindex="0" aria-live="off"></main>
+<button id="jump" class="jump" hidden>↓ Latest</button>
+<script src="app.js"></script>
+</body>
+</html>
