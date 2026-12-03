@@ -56,7 +56,40 @@ SWEEP_INTERVAL = 900  # seconds — full symbol sweep (hot path is primary disco
 MIN_TRADE_NOTIONAL = 10.0   # the minimum trade RiskManager.check enforces
 
 
-def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict) -> bool:
+def sell_filled(result) -> bool:
+    """True only when a SELL order was really placed.
+
+    executor.sell() returns a truthy dict {"skipped": ...} when it declines to act
+    (e.g. an open order is already pending), and None on failure. Callers used to
+    treat any truthy result as a sale, which logged phantom SELLs and booked
+    phantom proceeds.
+    """
+    return isinstance(result, dict) and not result.get("skipped")
+
+
+def price_exceeds_position_cap(symbol: str, price, portfolio: dict, positions_map: dict) -> bool:
+    """
+    True when one whole share of an UNHELD symbol costs more than the largest position the risk
+    manager can ever allow (the high-conviction cap, % of equity).
+
+    Orders are whole shares, so such a symbol always ends in qty=0: the executor returns None and
+    nothing is bought, but the Claude call was paid for and the decision logged as approved. With
+    ~$166 equity the cap is ~$24.90, which rules out most large caps on the watchlist.
+    Unknown price or equity never skips anything.
+    """
+    if symbol in positions_map:
+        return False
+    try:
+        price = float(price)
+        equity = float(portfolio.get("equity", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if price <= 0 or equity <= 0:
+        return False
+    return price > equity * config.risk.high_conviction_position_pct
+
+
+def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict, price=None) -> bool:
     """
     True when asking Claude about `symbol` cannot lead to a trade, so the call is wasted tokens.
 
@@ -71,6 +104,8 @@ def buy_is_unfundable(symbol: str, portfolio: dict, positions_map: dict) -> bool
     """
     if symbol in positions_map:
         return False
+    if price is not None and price_exceeds_position_cap(symbol, price, portfolio, positions_map):
+        return True    # one share is above any allowed position size: cannot buy, rotation does not help
     if is_market_open() and len(positions_map) >= config.risk.max_open_positions:
         return False   # rotation can free cash
     available = max(float(portfolio.get("cash", 0) or 0), float(portfolio.get("buying_power", 0) or 0))
@@ -81,7 +116,7 @@ def drop_unfundable_buys(snapshots: list, portfolio: dict, positions_map: dict) 
     """Sweep filter: (snapshots worth asking Claude about, symbols skipped), via buy_is_unfundable()."""
     kept, skipped = [], []
     for snap in snapshots:
-        if buy_is_unfundable(snap.symbol, portfolio, positions_map):
+        if buy_is_unfundable(snap.symbol, portfolio, positions_map, getattr(snap, "current_price", None)):
             skipped.append(snap.symbol)
         else:
             kept.append(snap)
@@ -567,9 +602,9 @@ def execute_opportunity_sell(
         return positions, positions_map
 
     logger.info("OPPORTUNITY SELL triggered: %s", sell_reason)
-    sell_result = executor.sell(symbol=weakest["symbol"], close_all=True)
+    sell_result = executor.sell(symbol=weakest["symbol"], close_all=True, replace_pending=True)
 
-    if not sell_result:
+    if not sell_filled(sell_result):
         logger.warning("Opportunity sell order failed for %s", weakest["symbol"])
         return positions, positions_map
 
@@ -1022,7 +1057,7 @@ def run_loop(
     snapshots, _unfundable = drop_unfundable_buys(snapshots, portfolio, positions_map)
     if _unfundable:
         logger.info(
-            "Skipping Claude for %d unheld symbol(s): cannot be funded (cash=$%.2f, buying power=$%.2f, "
+            "Skipping Claude for %d unheld symbol(s): cannot be funded or one share exceeds the position cap (cash=$%.2f, buying power=$%.2f, "
             "need $%.0f) and rotation is not possible right now",
             len(_unfundable), float(portfolio.get("cash", 0) or 0),
             float(portfolio.get("buying_power", 0) or 0), MIN_TRADE_NOTIONAL,
@@ -1347,8 +1382,9 @@ def run_loop(
                     close_all=True,
                     extended_hours=_ext,
                     limit_price=current_price if _ext else None,
+                    replace_pending=True,
                 )
-                if result and not hasattr(result, 'is_pdt'):
+                if sell_filled(result) and not hasattr(result, 'is_pdt'):
                     market_value = existing.get("market_value")
                     if not market_value:
                         qty = float(existing.get("qty", 0))
@@ -1525,28 +1561,34 @@ def run_mini_loop(
             if symbol in locked_symbols:
                 logger.info("[%s] [MINI] SELL skipped — locked by user", symbol)
                 continue
-            result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None)
-            store.log_execution(
-                order_id=result.get("order_id", "") if isinstance(result, dict) else "",
-                symbol=symbol,
-                side="SELL",
-                notional=float(positions_map[symbol]["market_value"]),
-                extra={"source": "mini", "fill_price": price},
-            )
-            logger.info("[MINI] SELL %s executed: %s", symbol, result)
+            result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
+            if sell_filled(result):
+                store.log_execution(
+                    order_id=result.get("order_id", ""),
+                    symbol=symbol,
+                    side="SELL",
+                    notional=float(positions_map[symbol]["market_value"]),
+                    extra={"source": "mini", "fill_price": price},
+                )
+                logger.info("[MINI] SELL %s executed: %s", symbol, result)
+            else:
+                logger.warning("[MINI] SELL %s not placed: %s", symbol, result)
         elif decision.action == "BUY" and symbol not in positions_map:
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
-            store.log_execution(
-                order_id=result.get("order_id", "") if isinstance(result, dict) else "",
-                symbol=symbol,
-                side="BUY",
-                notional=verdict.adjusted_notional,
-                stop_loss=stop,
-                take_profit=target,
-                extra={"source": "mini"},
-            )
-            logger.info("[MINI] BUY %s executed: %s", symbol, result)
+            if isinstance(result, dict) and result.get("order_id"):
+                store.log_execution(
+                    order_id=result.get("order_id", ""),
+                    symbol=symbol,
+                    side="BUY",
+                    notional=verdict.adjusted_notional,
+                    stop_loss=stop,
+                    take_profit=target,
+                    extra={"source": "mini"},
+                )
+                logger.info("[MINI] BUY %s executed: %s", symbol, result)
+            else:
+                logger.warning("[MINI] BUY %s not placed (no order): %s", symbol, result)
 
 
 def _drain_hot_queue(
@@ -1616,7 +1658,7 @@ def _drain_hot_queue(
             positions_map = {p["symbol"]: p for p in positions}
 
             # Unheld symbol we cannot pay for (and cannot rotate into): a Claude call cannot lead to a trade
-            if buy_is_unfundable(symbol, portfolio, positions_map):
+            if buy_is_unfundable(symbol, portfolio, positions_map, bar_dict.get("close")):
                 logger.debug("[HOT PATH] %s skipped — cannot be funded, no rotation possible", symbol)
                 continue
 
@@ -1709,31 +1751,37 @@ def _drain_hot_queue(
                 if decision.action == "BUY" and symbol not in positions_map:
                     stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
                     result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
-                    store.log_execution(
-                        order_id=result.get("order_id", "") if isinstance(result, dict) else "",
-                        symbol=symbol,
-                        side="BUY",
-                        notional=verdict.adjusted_notional,
-                        stop_loss=stop,
-                        take_profit=target,
-                        extra={"source": "hot_bar"},
-                    )
-                    logger.info("[HOT PATH] BUY %s executed: %s", symbol, result)
+                    if isinstance(result, dict) and result.get("order_id"):
+                        store.log_execution(
+                            order_id=result.get("order_id", ""),
+                            symbol=symbol,
+                            side="BUY",
+                            notional=verdict.adjusted_notional,
+                            stop_loss=stop,
+                            take_profit=target,
+                            extra={"source": "hot_bar"},
+                        )
+                        logger.info("[HOT PATH] BUY %s executed: %s", symbol, result)
+                    else:
+                        logger.warning("[HOT PATH] BUY %s not placed (no order): %s", symbol, result)
                 elif decision.action == "SELL" and symbol in positions_map:
                     if symbol in locked_symbols:
                         logger.info("[%s] [HOT PATH] SELL skipped — locked by user", symbol)
                     elif not is_market_open():
                         logger.info("[%s] [HOT PATH] SELL skipped — held-position sells only during market hours", symbol)
                     else:
-                        result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None)
-                        store.log_execution(
-                            order_id=result.get("order_id", "") if isinstance(result, dict) else "",
-                            symbol=symbol,
-                            side="SELL",
-                            notional=float(positions_map[symbol]["market_value"]),
-                            extra={"source": "hot_bar", "fill_price": price},
-                        )
-                        logger.info("[HOT PATH] SELL %s executed: %s", symbol, result)
+                        result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
+                        if sell_filled(result):
+                            store.log_execution(
+                                order_id=result.get("order_id", ""),
+                                symbol=symbol,
+                                side="SELL",
+                                notional=float(positions_map[symbol]["market_value"]),
+                                extra={"source": "hot_bar", "fill_price": price},
+                            )
+                            logger.info("[HOT PATH] SELL %s executed: %s", symbol, result)
+                        else:
+                            logger.warning("[HOT PATH] SELL %s not placed: %s", symbol, result)
             else:
                 logger.info("[HOT PATH] %s %s blocked: %s", symbol, decision.action, verdict.reason)
 
@@ -1929,8 +1977,9 @@ def _drain_news_signals(
             result = executor.sell(
                 symbol, close_all=True,
                 extended_hours=_ext, limit_price=price if _ext else None,
+                replace_pending=True,
             )
-            if result and not hasattr(result, "is_pdt"):
+            if sell_filled(result) and not hasattr(result, "is_pdt"):
                 store.log_execution(
                     order_id=result.get("order_id", ""), symbol=symbol, side="SELL",
                     notional=float(positions_map[symbol]["market_value"]),

@@ -176,6 +176,9 @@ class Fetcher:
         self.bar_requests += 1
         return {}
 
+    def get_premarket_move(self, symbol):
+        return 0.0     # only reached when the test happens to run pre-market
+
 
 def test_hot_queue_makes_no_claude_call_for_unfundable_symbols(closed):
     stream, engine = Stream(4), Engine()
