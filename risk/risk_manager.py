@@ -274,6 +274,16 @@ class RiskManager:
                 f"{'(HIGH urgency — full buying power used)' if is_high_urgency else ''}"
             )
 
+        # Orders are whole shares: if one share costs more than the sized notional the order ends
+        # as qty=0 and nothing is bought. Say so here instead of approving a trade that cannot
+        # happen (UMAC: 20 "approved" BUYs, no order, in one day).
+        if current_price and current_price > notional:
+            return RiskVerdict(
+                False,
+                f"One share (${current_price:.2f}) costs more than the allowed position "
+                f"(${notional:.2f}); account too small for a whole share.",
+            )
+
         return RiskVerdict(True, f"Approved -- notional=${notional:.2f}", adjusted_notional=notional)
 
     def record_sale(self, notional: float):
