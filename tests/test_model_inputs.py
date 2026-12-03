@@ -59,6 +59,7 @@ def engine():
     e._politician_provider = None
     e._regime_provider = None
     e._history_provider = None
+    e._daily_provider = None
     return e
 
 

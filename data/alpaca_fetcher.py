@@ -34,6 +34,7 @@ class AlpacaDataFetcher:
                 config.api_key, config.secret_key, paper=config.paper
             )
             self._daily_atr_cache: Dict[str, tuple] = {}  # symbol -> (date, atr|None)
+            self._daily_ctx_cache: Dict[str, tuple] = {}  # symbol -> (date, ctx|None, fetched_at)
             logger.info("AlpacaDataFetcher initialised (paper=%s)", config.paper)
         except ImportError:
             raise ImportError("Install alpaca-py: pip install alpaca-py")
@@ -180,6 +181,27 @@ class AlpacaDataFetcher:
         except Exception as e:
             logger.warning("Could not fetch pre-market move for %s: %s", symbol, e)
             return None
+
+    def get_daily_context(self, symbol: str) -> Optional[dict]:
+        """
+        Daily-timeframe context (previous close, SMA20/50, 60-session range, 5d/20d return) from
+        completed daily bars. One API call per symbol per US/Eastern date; a failure is retried
+        after 15 minutes instead of being cached for the day.
+        """
+        import time as _time
+        from signals.daily_context import build_daily_context
+        today = pd.Timestamp.now(tz="America/New_York").date()
+        cached = self._daily_ctx_cache.get(symbol)
+        if cached and cached[0] == today and (cached[1] is not None or _time.time() - cached[2] < 900):
+            return cached[1]
+        ctx = None
+        try:
+            bars = self.get_bars([symbol], lookback_bars=70, timeframe="1Day")
+            ctx = build_daily_context(bars.get(symbol), today=today)
+        except Exception as e:
+            logger.warning("Could not build daily context for %s: %s", symbol, e)
+        self._daily_ctx_cache[symbol] = (today, ctx, _time.time())
+        return ctx
 
     def get_daily_atr(self, symbol: str, period: int = 14) -> Optional[float]:
         """

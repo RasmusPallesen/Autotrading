@@ -12,6 +12,7 @@ from typing import List, Literal, Optional
 
 from llm import LLMClient, LLMError
 
+from signals.daily_context import daily_context_lines
 from signals.technical import SignalSnapshot
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,8 @@ SELL signal patterns:
 
 HOLD criteria:
 - RSI 45-55, price near VWAP, volume near average AND no research support = no clear direction → HOLD
-- Conflicting signals: favour the signal aligned with EMA-50 trend direction; HOLD only if BOTH trend AND momentum are ambiguous
+- The DAILY CONTEXT block (if present) is the real trend: the 1-minute EMA-50 is only a ~50-minute average. Prefer entries with the daily trend and be cautious buying a stock that already moved sharply today or sits at the top of its range
+- Conflicting signals: favour the signal aligned with the daily trend (else EMA-50); HOLD only if BOTH trend AND momentum are ambiguous
 - Research conviction < 0.50 AND weak technicals (RSI 45-55, below VWAP) → HOLD
 
 Research signal context (if a research signal is provided):
@@ -231,6 +233,19 @@ class AIDecisionEngine:
         # market regime () -> (mode, reason) and per-symbol history (symbol, held) -> dict.
         self._regime_provider = None
         self._history_provider = None
+        self._daily_provider = None   # (symbol) -> (symbol_ctx, spy_ctx) from signals.daily_context
+
+    def set_daily_provider(self, provider) -> None:
+        self._daily_provider = provider
+
+    def _daily_prompt_lines(self, symbol: str, price: float) -> list:
+        if not self._daily_provider:
+            return []
+        try:
+            ctx, spy = self._daily_provider(symbol)
+            return daily_context_lines(ctx, price, spy)
+        except Exception:
+            return []
 
     def set_politician_provider(self, provider) -> None:
         self._politician_provider = provider
@@ -420,6 +435,7 @@ class AIDecisionEngine:
             ]
         else:
             lines.append("\nNo existing position.")
+        lines += self._daily_prompt_lines(snapshot.symbol, snapshot.current_price)
         lines += self._history_prompt_lines(snapshot.symbol, bool(existing_position))
         lines += self._regime_prompt_lines()
 
