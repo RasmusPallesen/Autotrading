@@ -93,6 +93,7 @@ class AlpacaExecutor:
                 config.api_key, config.secret_key, paper=config.paper
             )
             self.paper = config.paper
+            self._fractionable_cache: dict = {}
             self._pdt_blocked = False
             self._notify = _NOTIFY  # Set True if PDT error fires — suppresses further sells this session
             logger.info("AlpacaExecutor initialised (paper=%s)", config.paper)
@@ -151,9 +152,25 @@ class AlpacaExecutor:
                 ref_price = current_price or limit_price
                 qty = math.floor(notional / ref_price)  # brackets require whole shares
                 if qty <= 0:
+                    if self._allow_fractional() and self.is_fractionable(symbol):
+                        # One share costs more than the position: buy a fraction. Alpaca allows no
+                        # bracket on fractional orders, so the software stop-monitor protects it.
+                        order_req = self._MarketOrderRequest(
+                            symbol=symbol,
+                            notional=round(notional, 2),
+                            side=self._OrderSide.BUY,
+                            time_in_force=self._TimeInForce.DAY,
+                        )
+                        logger.info(
+                            "BUY (FRACTIONAL, no broker stop - software-monitored) %s | notional=$%.2f | price~$%.2f | stop=$%s | target=$%s",
+                            symbol, notional, ref_price, stop_loss_price, take_profit_price,
+                        )
+                        order = self.client.submit_order(order_req)
+                        return self._buy_result(symbol, notional, stop_loss_price, take_profit_price, order, fractional=True)
                     logger.warning(
                         "BUY %s skipped — bracket qty=0 at price=$%.2f (notional=$%.2f); "
-                        "account too small for one share.", symbol, ref_price, notional,
+                        "account too small for one share%s.", symbol, ref_price, notional,
+                        "" if not self._allow_fractional() else " and the symbol is not fractionable",
                     )
                     return None
                 # Stop must be below entry and target above; guard against inversion.
@@ -186,30 +203,7 @@ class AlpacaExecutor:
                 )
             order = self.client.submit_order(order_req)
 
-            logger.info(
-                "BUY %s | notional=$%.2f | order_id=%s | paper=%s",
-                symbol, notional, order.id, self.paper,
-            )
-            result = {
-                "order_id": str(order.id),
-                "symbol": symbol,
-                "side": "BUY",
-                "notional": notional,
-                "stop_loss": stop_loss_price,
-                "take_profit": take_profit_price,
-            }
-            if self._notify:
-                notify_buy(
-                    symbol=symbol,
-                    notional=notional,
-                    confidence=0.0,   # Caller patches this via _last_decision if needed
-                    urgency="MEDIUM",
-                    rationale="",
-                    stop_loss=stop_loss_price,
-                    take_profit=take_profit_price,
-                    paper=self.paper,
-                )
-            return result
+            return self._buy_result(symbol, notional, stop_loss_price, take_profit_price, order)
 
         except Exception as e:
             error = _parse_alpaca_error(e)
@@ -403,6 +397,52 @@ class AlpacaExecutor:
             logger.error("Failed to place SELL for %s: %s", symbol, e)
             return None
 
+    @staticmethod
+    def _allow_fractional() -> bool:
+        import os
+        return os.getenv("FRACTIONAL_BUYS", "1").strip().lower() not in ("0", "false", "no", "off")
+
+    def _buy_result(self, symbol, notional, stop_loss_price, take_profit_price, order, fractional=False) -> dict:
+        logger.info("BUY %s | notional=$%.2f | order_id=%s | paper=%s%s", symbol, notional, order.id, self.paper,
+                    " | FRACTIONAL" if fractional else "")
+        result = {
+            "order_id": str(order.id),
+            "symbol": symbol,
+            "side": "BUY",
+            "notional": notional,
+            "stop_loss": stop_loss_price,
+            "take_profit": take_profit_price,
+        }
+        if fractional:
+            result["fractional"] = True
+        if self._notify:
+            notify_buy(
+                symbol=symbol,
+                notional=notional,
+                confidence=0.0,   # Caller patches this via _last_decision if needed
+                urgency="MEDIUM",
+                rationale="",
+                stop_loss=stop_loss_price,
+                take_profit=take_profit_price,
+                paper=self.paper,
+            )
+        return result
+
+    def is_fractionable(self, symbol: str) -> bool:
+        """True when the broker lists `symbol` as tradable and fractionable. Cached; fails closed
+        (a lookup error means no fractional order). New listings are often not fractionable yet."""
+        cached = self._fractionable_cache.get(symbol)
+        if cached is not None:
+            return cached
+        try:
+            asset = self.client.get_asset(symbol)
+            ok = bool(getattr(asset, "tradable", False)) and bool(getattr(asset, "fractionable", False))
+        except Exception as e:
+            logger.warning("Could not look up asset %s: %s", symbol, e)
+            return False
+        self._fractionable_cache[symbol] = ok
+        return ok
+
     # ── Protective overnight stops ────────────────────────────────────────────
     PROTECT_PREFIX = "protect-"
 
@@ -430,8 +470,11 @@ class AlpacaExecutor:
         import math
         whole = math.floor(abs(float(qty)))
         if whole < 1:
-            logger.warning("Protective stop %s skipped - position %.4f is less than one whole share", symbol, qty)
+            logger.warning("OVERNIGHT RISK: %s (%.4f shares) cannot get a protective stop (less than one whole share) and stays unprotected until the next session", symbol, abs(float(qty)))
             return None
+        if abs(float(qty)) - whole > 1e-6:
+            logger.warning("Protective stop %s covers %d whole share(s); the fractional remainder (%.4f) cannot be stopped overnight",
+                           symbol, whole, abs(float(qty)) - whole)
         try:
             self.cancel_orders_for_symbol(symbol)
             from datetime import datetime, timezone

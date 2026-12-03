@@ -35,10 +35,24 @@ class RiskManager:
         self.max_daily_drawdown_pct = config.max_daily_drawdown_pct
         self.max_open_positions = config.max_open_positions
         self.min_settled_cash_reserve = getattr(config, 'min_settled_cash_reserve', 30.0)
+        self.allow_fractional = bool(getattr(config, 'allow_fractional', False))
+        self._fractionable = None   # optional callable symbol -> bool (set by main: broker asset lookup)
 
         self._daily_start_equity: Optional[float] = None
         self._killed = False
         self.settlement = SettlementTracker()
+
+    def set_fractionable_checker(self, checker) -> None:
+        self._fractionable = checker
+
+    def can_buy_fractional(self, symbol: str) -> bool:
+        """Fractional buys are enabled and the broker lists the symbol as fractionable."""
+        if not self.allow_fractional or self._fractionable is None:
+            return False
+        try:
+            return bool(self._fractionable(symbol))
+        except Exception:
+            return False
 
     def check(
         self,
@@ -277,7 +291,7 @@ class RiskManager:
         # Orders are whole shares: if one share costs more than the sized notional the order ends
         # as qty=0 and nothing is bought. Say so here instead of approving a trade that cannot
         # happen (UMAC: 20 "approved" BUYs, no order, in one day).
-        if current_price and current_price > notional:
+        if current_price and current_price > notional and not self.can_buy_fractional(decision.symbol):
             return RiskVerdict(
                 False,
                 f"One share (${current_price:.2f}) costs more than the allowed position "
