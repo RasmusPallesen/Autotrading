@@ -39,6 +39,16 @@ if [ -x ".venv-dash/bin/pip" ]; then
     sudo -u trader .venv-dash/bin/pip install -r requirements-dashboard.txt -q
 fi
 
+# External performance page: refresh the static files (data.json is written by its own timer)
+SITE_DIR="${SITE_DIR:-/var/www/trader}"
+if [ -d "$SITE_DIR" ] && [ -d "$PROJECT_DIR/trader_site/static" ]; then
+    for f in "$PROJECT_DIR"/trader_site/static/*; do
+        [ "$(basename "$f")" = "data.json" ] || cp -f "$f" "$SITE_DIR/"
+    done
+    chown -R trader:trader "$SITE_DIR" 2>/dev/null || true
+    echo "Performance page files updated in $SITE_DIR"
+fi
+
 if [ "$RESTART" = "--restart" ]; then
     echo "Restarting services..."
     systemctl restart trading-research || true

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Trader — Autonomous equity trading</title>
+<meta name="description" content="Three AI agents — news, research and execution — trading US equities under a hard-coded risk framework.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="ribbon" id="ribbon" hidden></div>
+
+<header class="mast">
+  <div class="wrap mast-in">
+    <a class="mark" href="#top" aria-label="Trader — home"><span class="mark-t">TRADER</span><span class="mark-s">Autonomous equity trading</span></a>
+    <nav aria-label="Sections">
+      <a href="#performance">Performance</a><a href="#agents">Agents</a><a href="#process">Process</a><a href="#risk">Risk</a><a href="#disclosures">Disclosures</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Live account · Real capital · US equities</p>
+    <h1>Three AI agents.<br>One disciplined process.</h1>
+    <p class="lede">A news agent reads the market, a research agent does the homework, and a trading agent makes the call.
+      Every decision then has to pass a hard-coded risk framework before an order reaches the market.</p>
+    <dl class="kpis" id="kpis" aria-label="Key figures"></dl>
+    <p class="asof" id="asof"></p>
+  </div>
+</section>
+
+<section id="performance" class="sec">
+  <div class="wrap">
+    <h2><span class="num">01</span> Performance</h2>
+    <p class="sub">Time-weighted return of the live brokerage account, indexed to 100, against the S&amp;P 500. Deposits and withdrawals are excluded, so adding capital never shows up as performance.</p>
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="legend"><span class="lg l1"></span>Trader <span class="lg l2"></span><span id="benchName">S&amp;P 500 (SPY)</span></div>
+        <div class="ranges" id="ranges" role="group" aria-label="Range">
+          <button data-r="30">1M</button><button data-r="90">3M</button><button data-r="ytd">YTD</button><button data-r="all" class="on">All</button>
+        </div>
+      </div>
+      <div class="chart" id="chart" role="img" aria-label="Indexed return chart"></div>
+      <p class="chart-note" id="chartNote"></p>
+    </div>
+    <div class="two">
+      <div>
+        <h3>Risk &amp; return statistics</h3>
+        <table class="tbl" id="stats"></table>
+      </div>
+      <div>
+        <h3>Monthly returns</h3>
+        <div class="scroll"><table class="tbl mtbl" id="monthly"></table></div>
+      </div>
+    </div>
+    <ul class="notes" id="notes"></ul>
+  </div>
+</section>
+
+<section id="agents" class="sec alt">
+  <div class="wrap">
+    <h2><span class="num">02</span> The agents</h2>
+    <p class="sub">Three specialised agents run as separate services around the clock. Each writes to a shared store; none can bypass the risk gate.</p>
+    <div class="cards3">
+      <article class="agent">
+        <span class="rn">I</span><h3>News Agent</h3><p class="role">Reads the tape</p>
+        <p>Streams broker news in real time and has a language model classify each story: which <em>catalyst</em> it is (FDA event, earnings surprise, analyst action, partnership, guidance change, legal risk), the direction, and a conviction score with an expiry.</p>
+        <p>Only catalysts on a tradeable list can trigger a trade — generic news cannot.</p>
+        <div class="count"><b data-k="news_analyses">—</b><span>stories analysed</span></div>
+      </article>
+      <article class="agent">
+        <span class="rn">II</span><h3>Research Agent</h3><p class="role">Does the homework</p>
+        <p>Continuously scans a universe of <span data-k="universe_size">—</span> names: SEC filings, insider purchases, the earnings calendar, IPOs, momentum and pre-breakout screens. A language model weighs the evidence into a research report with a conviction level and its key risks.</p>
+        <p>Mechanical signals never overwrite a stronger or bearish thesis.</p>
+        <div class="count"><b data-k="research_reports">—</b><span>research analyses</span></div>
+      </article>
+      <article class="agent">
+        <span class="rn">III</span><h3>Trading Agent</h3><p class="role">Makes the call</p>
+        <p>Combines intraday technicals and VWAP, the daily trend, the market regime, news and research signals, and its own recent decisions into a BUY / SELL / HOLD verdict with a confidence score.</p>
+        <p>The verdict is only a proposal: position size, stops and limits are set by the risk framework, not by the model.</p>
+        <div class="count"><b data-k="trading_evaluations">—</b><span>trade evaluations</span></div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="process" class="sec">
+  <div class="wrap">
+    <h2><span class="num">03</span> From headline to order</h2>
+    <ol class="flow">
+      <li><b>Detect</b><span>News and filings arrive; screens flag unusual activity.</span></li>
+      <li><b>Assess</b><span>Language models score the catalyst and write a conviction signal.</span></li>
+      <li><b>Decide</b><span>The trading agent weighs signal, price action, trend and regime.</span></li>
+      <li><b>Gate</b><span>The risk framework sizes the position or refuses the trade.</span></li>
+      <li><b>Execute</b><span>Orders go to the broker with a defined stop and target.</span></li>
+      <li><b>Monitor</b><span>Stops, targets and overnight protection are watched continuously.</span></li>
+    </ol>
+  </div>
+</section>
+
+<section id="risk" class="sec alt">
+  <div class="wrap">
+    <h2><span class="num">04</span> Risk framework</h2>
+    <p class="sub">These limits are enforced in code, independent of what any model says.</p>
+    <div class="grid" id="riskGrid"></div>
+    <p class="exposure" id="exposure"></p>
+  </div>
+</section>
+
+<section id="disclosures" class="sec">
+  <div class="wrap narrow">
+    <h2><span class="num">05</span> Important information</h2>
+    <div class="legal">
+      <p><b>Not investment advice.</b> This page is provided for information only. It is not an offer, a solicitation or a recommendation to buy or sell any security, and it is not investment, legal or tax advice. The agents trade a single private brokerage account; no outside capital is managed.</p>
+      <p><b>Past performance is not a guide to future results.</b> The track record is short and based on a small account. Results can be materially affected by a small number of trades, and trading can lose all invested capital.</p>
+      <p><b>How figures are calculated.</b> Returns are time-weighted from the broker's daily account equity, with deposits and withdrawals removed. They are net of commissions and any fees charged by the broker, and are not adjusted for taxes. Execution prices on a small account may not be achievable at larger size. The benchmark is the SPY ETF price return (dividends excluded).</p>
+      <p><b>Model risk.</b> The agents use large language models, which can misread news, hallucinate or fail. Data feeds can be delayed, incomplete or wrong. Software, broker and network failures can lead to missed, delayed or unintended orders.</p>
+      <p><b>No live positions are shown.</b> Holdings, orders and symbols are deliberately not published.</p>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="foot"><div class="wrap"><span>© Trader</span><span id="footAsof"></span></div></footer>
+<script src="app.js"></script>
+</body>
+</html>
