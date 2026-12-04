@@ -252,6 +252,23 @@ def test_timeout_falls_back_and_pauses_cli(monkeypatch):
     assert seen["calls"] == 1                                   # second call skipped the CLI
 
 
+def test_custom_timeout_is_used_and_can_leave_the_shared_cooldown_alone(monkeypatch):
+    seen = fake_run(monkeypatch, raises=subprocess.TimeoutExpired(cmd="claude", timeout=1))
+    c = LLMClient("evaluator", default_model="m", backend="cli", cli_timeout=600, trip_on_timeout=False)
+    with pytest.raises(LLMError) as ei:
+        c.complete("s", "u")
+    assert ei.value.kind == "timeout" and "600s" in str(ei.value)
+    assert seen["kwargs"]["timeout"] == 600
+    assert not llm_client._breaker.blocked()                    # the trading agents are not paused by this slow call
+
+
+def test_default_timeout_still_trips_the_cooldown(monkeypatch):
+    fake_run(monkeypatch, raises=subprocess.TimeoutExpired(cmd="claude", timeout=1))
+    with pytest.raises(LLMError):
+        make("cli").complete("s", "u")
+    assert llm_client._breaker.blocked()
+
+
 def test_cli_missing_binary_falls_back_in_hybrid(monkeypatch):
     monkeypatch.setattr(llm_client, "_find_cli", lambda: None)
     seen = fake_run(monkeypatch, stdout=cli_ok())

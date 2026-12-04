@@ -187,8 +187,14 @@ class LLMClient:
     """
 
     def __init__(self, agent: str, api_key: str = "", default_model: str = "",
-                 trade_store=None, backend: Optional[str] = None):
+                 trade_store=None, backend: Optional[str] = None,
+                 cli_timeout: Optional[int] = None, trip_on_timeout: bool = True):
+        """cli_timeout: seconds one CLI call may take (default LLM_CLI_TIMEOUT, 90). trip_on_timeout=False
+        keeps a slow, deliberately long call (the daily evaluation) from pausing the CLI for the trading
+        agents, which share the cooldown."""
         self.agent = agent
+        self.cli_timeout = int(cli_timeout or CLI_TIMEOUT_SECONDS)
+        self.trip_on_timeout = trip_on_timeout
         self.api_key = api_key or ""
         self.default_model = default_model
         self._trade_store = trade_store
@@ -290,17 +296,18 @@ class LLMClient:
         # for parity with the API path; override with LLM_CLI_MAX_THINKING_TOKENS.
         env["MAX_THINKING_TOKENS"] = os.getenv("LLM_CLI_MAX_THINKING_TOKENS", "0")
 
-        if not _cli_slots.acquire(timeout=CLI_TIMEOUT_SECONDS):
+        if not _cli_slots.acquire(timeout=self.cli_timeout):
             raise LLMError("all CLI slots busy", kind="timeout")
         try:
             try:
                 proc = subprocess.run(
                     cmd, input=user, capture_output=True, text=True,
-                    timeout=CLI_TIMEOUT_SECONDS, cwd=str(cwd), env=env,
+                    timeout=self.cli_timeout, cwd=str(cwd), env=env,
                 )
             except subprocess.TimeoutExpired as e:
-                _breaker.trip("CLI timeout", CLI_TIMEOUT_COOLDOWN_SECONDS)
-                raise LLMError(f"CLI timed out after {CLI_TIMEOUT_SECONDS}s", kind="timeout") from e
+                if self.trip_on_timeout:
+                    _breaker.trip("CLI timeout", CLI_TIMEOUT_COOLDOWN_SECONDS)
+                raise LLMError(f"CLI timed out after {self.cli_timeout}s", kind="timeout") from e
             except OSError as e:
                 _breaker.trip("CLI could not start", CLI_COOLDOWN_SECONDS)
                 raise LLMError(f"CLI could not start: {e}", kind="missing") from e
