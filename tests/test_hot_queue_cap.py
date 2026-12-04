@@ -23,6 +23,13 @@ import pytest
 main = pytest.importorskip("main")
 
 
+@pytest.fixture(autouse=True)
+def fresh_evaluation_clock():
+    main._last_evaluated.clear()          # the hot path now skips symbols evaluated in the last few minutes
+    yield
+    main._last_evaluated.clear()
+
+
 def uptrend_bars(n=60):
     """Rising 1-minute bars, so the 'unowned + bearish context' shortcut (which skips Claude) is not taken."""
     rng = np.random.default_rng(7)
