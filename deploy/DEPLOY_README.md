@@ -403,3 +403,17 @@ sudo systemctl start trading-evaluator.service                     # run it now 
 The evaluation pages contain symbols, prices and positions, so `/evalueringer` is **always** behind a login, also when the rest of the
 site is public (`--eval-user`, separate password). Redo a day: `python -m evaluator.run --date 2026-12-03 --force --no-email`.
 The report is only as good as its inputs: one day is a small sample, and the model is told to separate repeated patterns from single observations.
+
+## LLM budget and rate-limit awareness (trading agent)
+
+The subscription has a usage limit shared by all agents (and your own use). On 4 Dec the trading agent alone used 4.56 M tokens in
+1,202 calls before 13:00 ET and the CLI was then paused ("rate limit / usage limit") for the rest of the session. Now:
+- **Daily budget** (`TRADING_DAILY_TOKEN_BUDGET`, default 2,500,000 tokens, counted from `api_usage` since midnight ET): below 70 % everything runs;
+  70-100 % only held positions and news-triggered evaluations (no scans of unheld symbols); 100-120 % only held positions; above 120 % no calls.
+  Mode changes are logged as `LLM budget: CONSERVE ...`.
+- **Pause awareness**: while the pure subscription backend (`LLM_BACKEND_TRADING=cli`) is paused the sweep, hot path, mini loop and news path skip
+  their work (no data fetches, no per-symbol error lines); one `LLM paused (...)` warning every 10 minutes. With `hybrid` the client falls back to the API itself.
+- **Per-symbol throttle** in the hot path: at most one evaluation per unheld symbol per 5 minutes (2 minutes for held ones).
+- Stops, targets and broker orders never use the model (`_check_software_stops` has no LLM access; a test enforces this), so a paused or exhausted
+  LLM costs discretionary entries and exits only. Retrying a usage limit with a short back-off would not help (the limit lasts hours; the client already
+  pauses the CLI for 30 minutes).

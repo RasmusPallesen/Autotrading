@@ -9,6 +9,7 @@ import logging
 import signal
 import sys
 import time
+from typing import Optional
 from datetime import datetime, timezone
 
 import config
@@ -65,6 +66,41 @@ def sell_filled(result) -> bool:
     phantom proceeds.
     """
     return isinstance(result, dict) and not result.get("skipped")
+
+
+# ── LLM budget and pause awareness ────────────────────────────────────────────
+# Stops, targets and broker orders never depend on the language model (_check_software_stops has no LLM
+# access), so skipping evaluations when the budget is spent or the CLI is paused costs discretionary entries and
+# exits only. See common/token_budget.py for the incident this guards against.
+HOT_MIN_GAP_NEW = 300       # seconds between hot-bar evaluations of the same unheld symbol
+HOT_MIN_GAP_HELD = 120      # ... of a held symbol
+_budget = None              # common.token_budget.TokenBudget, created in main()
+_pause_logged_at = 0.0
+
+
+def llm_paused() -> Optional[str]:
+    """Reason the trading LLM is unavailable right now (None = available). Only the pure subscription backend
+    is affected: with `hybrid` the client falls back to the API by itself."""
+    from llm import cli_pause_reason, resolve_backend
+    if resolve_backend("trading") != "cli":
+        return None
+    reason = cli_pause_reason()
+    global _pause_logged_at
+    if reason and time.time() - _pause_logged_at > 600:
+        _pause_logged_at = time.time()
+        logger.warning("LLM paused (%s) - skipping evaluations; stops, targets and broker orders are unaffected", reason)
+    return reason
+
+
+def llm_gate(symbol: str, held: bool, source: str = "hot") -> bool:
+    """May we spend an LLM call on this evaluation? False while the CLI is paused or the daily budget is used up
+    (lowest-value calls are dropped first)."""
+    if llm_paused():
+        return False
+    if _budget is not None and not _budget.allows(held, source):
+        logger.debug("[BUDGET] %s (%s%s) skipped - daily LLM budget mode %s", symbol, source, ", held" if held else "", _budget.mode())
+        return False
+    return True
 
 
 _fractional_checker = None   # callable symbol -> bool (broker asset lookup), set in main()
@@ -1003,6 +1039,8 @@ def run_loop(
     regime_mode: str = "OK",
 ):
     logger.info("--- Agent loop tick ---")
+    if llm_paused():
+        return []                       # nothing in the sweep works without the model
 
     # 1. Portfolio state
     try:
@@ -1192,6 +1230,7 @@ def run_loop(
     # end in HOLD (or a risk-manager block), and each call costs ~5,000 subscription tokens.
     snapshots, _unfundable = drop_unfundable_buys(
         snapshots, portfolio, positions_map, atr_lookup=lambda sym: _risk_atr(sym, data_fetcher))
+    snapshots = [sn for sn in snapshots if llm_gate(sn.symbol, sn.symbol in positions_map, "sweep")]
     if _unfundable:
         logger.info(
             "Skipping Claude for %d unheld symbol(s): cannot be funded or one share exceeds the position cap (cash=$%.2f, buying power=$%.2f, "
@@ -1615,6 +1654,9 @@ def run_mini_loop(
             logger.debug("[MINI] %s skipped — locked by user (sell evaluation suppressed)", symbol)
             continue
 
+        if not llm_gate(symbol, True, "mini"):
+            continue
+
         # Skip if the hot path already evaluated this symbol within the last
         # MINI_INTERVAL seconds — avoids paying for the same decision twice.
         last_eval = _last_evaluated.get(symbol, 0)
@@ -1812,6 +1854,16 @@ def _drain_hot_queue(
                 logger.debug("[HOT PATH] %s skipped — locked by user (sell evaluation suppressed)", symbol)
                 continue
 
+            # LLM unavailable or budget spent: skip before any further work. Then at most one evaluation per
+            # symbol per few minutes (AMZN alone was evaluated 78 times on 4 Dec).
+            _held = symbol in positions_map
+            if not llm_gate(symbol, _held, "hot"):
+                continue
+            _gap = HOT_MIN_GAP_HELD if _held else HOT_MIN_GAP_NEW
+            if time.time() - _last_evaluated.get(symbol, 0) < _gap:
+                logger.debug("[HOT PATH] %s skipped — evaluated %.0fs ago (min %ds)", symbol, time.time() - _last_evaluated.get(symbol, 0), _gap)
+                continue
+
             # Skip Claude for unowned symbols on bearish bars — we only want BUY
             # signals for new entries; a SELL rec on an unowned stock is worthless.
             # Exception: if the triggering bar itself is a strong green candle (≥+0.5%
@@ -1999,6 +2051,8 @@ def _drain_news_signals(
 
         if buy_is_unfundable(symbol, portfolio, positions_map):
             logger.info("[NEWS HOT] %s skipped — cannot be funded and no rotation possible right now", symbol)
+            continue
+        if not llm_gate(symbol, symbol in positions_map, "news_hot"):
             continue
         # A bearish signal on a stock we do not own cannot lead to a trade (no shorting):
         # asking Claude would only produce a SELL that is then ignored.
@@ -2308,7 +2362,10 @@ def main():
     ai_engine.set_daily_provider(
         lambda sym: (data_fetcher.get_daily_context(sym), data_fetcher.get_daily_context("SPY"))
     )
-    global _fractional_checker
+    global _fractional_checker, _budget
+    from common.token_budget import TokenBudget, trade_store_counter
+    _budget = TokenBudget(trade_store_counter(store, "trading"))
+    logger.info("Trading LLM budget: %s tokens/day (TRADING_DAILY_TOKEN_BUDGET); conserve from 70%%", f"{_budget.budget:,}")
     _fractional_checker = executor.is_fractionable
     risk.set_fractionable_checker(executor.is_fractionable)
     if config.risk.allow_fractional:

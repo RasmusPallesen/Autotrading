@@ -178,6 +178,11 @@ def _find_cli() -> Optional[str]:
 
 # ── Client ───────────────────────────────────────────────────────────────────
 
+def cli_pause_reason() -> Optional[str]:
+    """Why the subscription CLI is currently paused (rate/usage limit, timeout, auth), or None. Shared between the app's processes."""
+    return _breaker.blocked()
+
+
 class LLMClient:
     """
     complete(system, user, model, max_tokens) -> LLMResult   (raises LLMError)

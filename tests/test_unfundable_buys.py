@@ -32,6 +32,13 @@ BROKE = {"equity": 166.41, "cash": 0.38, "buying_power": 0.38}
 FUNDED = {"equity": 166.41, "cash": 100.0, "buying_power": 100.0}
 
 
+@pytest.fixture(autouse=True)
+def fresh_evaluation_clock():
+    main._last_evaluated.clear()          # the hot path now skips symbols evaluated in the last few minutes
+    yield
+    main._last_evaluated.clear()
+
+
 def held(*symbols):
     return {s: {"symbol": s} for s in symbols}
 
