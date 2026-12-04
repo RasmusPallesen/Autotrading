@@ -10,6 +10,9 @@
 #   --private   behind HTTP basic auth (password asked for, >= 12 characters, or LOG_PASSWORD_HASH)
 #   --public    open to everyone. Choose one of the two explicitly; there is no default.
 #   Re-run with the other flag to switch.
+#   /evalueringer (the daily trade evaluations: symbols, prices, positions) is ALWAYS behind a login, even
+#   with --public. In --private mode the same login covers it; with --public it asks for a separate login
+#   (--eval-user, default rasmus; password prompt or EVAL_PASSWORD_HASH).
 #
 # Before running: DNS A record  <domain> -> this server's public IPv4.
 #
@@ -37,6 +40,7 @@ IMPORT_LINE="import /etc/caddy/conf.d/*.caddy"
 DOMAIN=""
 MODE=""
 AUTH_USER="viewer"
+EVAL_USER="rasmus"
 DISABLE=0
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -47,6 +51,7 @@ while [ $# -gt 0 ]; do
         --private) MODE="private"; shift ;;
         --public)  MODE="public"; shift ;;
         --user)    AUTH_USER="${2:-}"; shift 2 ;;
+        --eval-user) EVAL_USER="${2:-}"; shift 2 ;;
         --disable) DISABLE=1; shift ;;
         -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
         *) die "unknown argument: $1 (see --help)" ;;
@@ -67,6 +72,7 @@ fi
 echo "$DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' || die "invalid domain: $DOMAIN"
 [ -n "$MODE" ] || die "choose --private (password) or --public (open to everyone) explicitly"
 echo "$AUTH_USER" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "invalid --user (letters, digits, _ . - only)"
+echo "$EVAL_USER" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "invalid --eval-user (letters, digits, _ . - only)"
 command -v caddy >/dev/null 2>&1 || die "Caddy is not installed (deploy/install_dashboard.sh or install_ntfy.sh installs it)"
 [ -f "$CADDYFILE" ] || die "$CADDYFILE missing"
 [ -f "$ENV_FILE" ] || die "$ENV_FILE not found - run deploy/setup.sh first"
@@ -101,12 +107,33 @@ if [ "$MODE" = "private" ]; then
     }"
 fi
 
+EVAL_AUTH_BLOCK=""
+if [ "$MODE" = "public" ]; then
+    if [ -z "${EVAL_PASSWORD_HASH:-}" ]; then
+        echo ""
+        echo "The evaluations stay private. Choose the password for '$EVAL_USER' (not echoed, stored only as a hash)."
+        read -r -s -p "Password: " P1; echo
+        read -r -s -p "Repeat:   " P2; echo
+        [ -n "$P1" ] || die "empty password"
+        [ "$P1" = "$P2" ] || die "passwords do not match"
+        [ "${#P1}" -ge 12 ] || die "use at least 12 characters"
+        EVAL_PASSWORD_HASH="$(caddy hash-password --plaintext "$P1")"
+        unset P1 P2
+    fi
+    EVAL_AUTH_BLOCK="    @evalpath path /evalueringer /evalueringer/*
+    basicauth @evalpath {
+        $EVAL_USER $EVAL_PASSWORD_HASH
+    }"
+fi
+
 # ── web root ─────────────────────────────────────────────────────────────────
 echo "Installing the page into $SITE_DIR..."
 mkdir -p "$SITE_DIR"
-cp -f "$PROJECT_DIR"/trader_site/static/* "$SITE_DIR"/
+cp -rf "$PROJECT_DIR"/trader_site/static/. "$SITE_DIR"/
+mkdir -p "$SITE_DIR/evalueringer/data"                 # written by the daily evaluation (trader-evaluator)
 chown -R trader:trader "$SITE_DIR" 2>/dev/null || true
-chmod 755 "$SITE_DIR"; chmod 644 "$SITE_DIR"/* 2>/dev/null || true
+find "$SITE_DIR" -type d -exec chmod 755 {} + 2>/dev/null || true
+find "$SITE_DIR" -type f -exec chmod 644 {} + 2>/dev/null || true
 
 # ── data job ─────────────────────────────────────────────────────────────────
 echo "Installing the data timer..."
@@ -152,6 +179,7 @@ $DOMAIN {
     root * $SITE_DIR
     encode zstd gzip
 $AUTH_BLOCK
+$EVAL_AUTH_BLOCK
     header {
         X-Content-Type-Options nosniff
         X-Frame-Options DENY
@@ -160,7 +188,7 @@ $AUTH_BLOCK
         Content-Security-Policy "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
         -Server
     }
-    @data path /data.json
+    @data path /data.json /evalueringer/data/*
     header @data Cache-Control "no-store"
     file_server
 }

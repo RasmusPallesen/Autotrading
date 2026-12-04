@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Evalueringer — Trader</title>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="eval.css">
+</head>
+<body>
+<div class="ribbon" id="ribbon" hidden></div>
+<header class="mast">
+  <div class="wrap mast-in">
+    <a class="mark" href="../" aria-label="Til forsiden"><span class="mark-t">TRADER</span><span class="mark-s">Daglig evaluering</span></a>
+    <nav aria-label="Navigation"><a href="../">Forside</a><a href="#" id="latest">Seneste</a></nav>
+  </div>
+</header>
+
+<main class="wrap ev">
+  <aside class="days" aria-label="Dage">
+    <h2 class="days-h">Rapporter</h2>
+    <ol id="days"></ol>
+  </aside>
+  <article id="report" class="report" aria-live="polite"><p class="muted">Henter rapporter …</p></article>
+</main>
+<footer class="foot"><div class="wrap"><span>Intern rapport — indeholder handler og kurser</span><span id="stamp"></span></div></footer>
+<script src="app.js"></script>
+</body>
+</html>
