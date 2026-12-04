@@ -18,9 +18,16 @@
     const w = el("div", "tw"), t = el("table", "tbl t"), thead = el("thead"), hr = el("tr");
     headers.forEach((h, i) => hr.append(el("th", aligns && aligns[i] === "l" ? "l" : "", h)));
     thead.append(hr); const tb = el("tbody");
-    rows.forEach((r) => { const tr = el("tr"); r.forEach((c, i) => { const td = el("td", (aligns && aligns[i] === "l" ? "l " : "") + (c && c.cls ? c.cls : ""), c && c.t != null ? c.t : c); tr.append(td); }); tb.append(tr); });
+    rows.forEach((r) => {
+      const tr = el("tr");
+      r.cells.forEach((c, i) => { tr.append(el("td", (aligns && aligns[i] === "l" ? "l " : "") + (c && c.cls ? c.cls : ""), c && c.t != null ? c.t : c)); });
+      tb.append(tr);
+      // free text goes on its own full-width line, so the numeric columns always fit on one screen
+      (r.notes || []).forEach((n, i, all) => { const nr = el("tr", "nr"), td = el("td", "nc" + (i === all.length - 1 ? " end" : ""), n.t); td.colSpan = headers.length; if (n.cls) td.classList.add(n.cls); nr.append(td); tb.append(nr); });
+    });
     t.append(thead, tb); w.append(t); return w;
   }
+  const plain = (rows) => rows.map((r) => ({ cells: r }));
 
   function renderList() {
     const ol = $("days"); ol.replaceChildren();
@@ -54,14 +61,18 @@
     const verdict = {}; (r.trades || []).forEach((t) => { verdict[t.order_id] = t; });
     if ((r.trades || []).length) {
       root.append(el("h2", null, "Handler vs. lukkekurs"));
-      const rows = r.trades.map((t) => [
-        t.time_et, { t: t.symbol, cls: "l" }, t.side === "BUY" ? "Køb" : "Salg", px(t.price), px(t.close),
-        t.side === "BUY" ? { t: pct(t.return_to_close), cls: cls(t.return_to_close) } : { t: pct(t.realized), cls: cls(t.realized) },
-        t.side === "BUY" ? pct(t.mfe) + " / " + pct(t.mae) : "efter: " + pct(t.high_after) + " / " + pct(t.low_after),
-        t.hold_minutes != null ? t.hold_minutes + " min" : "–", { t: (t.source || t.kind || "–"), cls: "l" },
-        { t: (t.verdict || "–") + (t.comment ? " — " + t.comment : ""), cls: "l v-" + (t.verdict || "neutral") }]);
-      root.append(table(["ET", "Symbol", "Side", "Kurs", "Luk", "Til luk. / real.", "Maks op / ned", "Hold", "Kilde", "Vurdering"], rows, ["", "l", "", "", "", "", "", "", "l", "l"]));
-      root.append(el("p", "small", "Køb: afkast fra købskurs til lukkekurs og største bevægelse op/ned efter handlen. Salg: realiseret afkast og største bevægelse efter salget."));
+      const rows = r.trades.map((t) => {
+        const notes = [];
+        if (t.verdict || t.comment) notes.push({ t: "Vurdering: " + (t.verdict || "–") + (t.comment ? " — " + t.comment : ""), cls: "v-" + (t.verdict || "neutral") });
+        if (t.rationale) notes.push({ t: "Agentens begrundelse: " + t.rationale, cls: "rat" });
+        return { cells: [
+          t.time_et, { t: t.symbol, cls: "l" }, t.side === "BUY" ? "Køb" : "Salg", px(t.price), px(t.close),
+          t.side === "BUY" ? { t: pct(t.return_to_close), cls: cls(t.return_to_close) } : { t: pct(t.realized), cls: cls(t.realized) },
+          t.side === "BUY" ? pct(t.mfe, 1, false) + " / " + pct(t.mae, 1, false) : pct(t.high_after, 1, false) + " / " + pct(t.low_after, 1, false),
+          t.hold_minutes != null ? t.hold_minutes + " min" : "–", { t: (t.source || t.kind || "–"), cls: "l" }], notes };
+      });
+      root.append(table(["ET", "Symbol", "Side", "Kurs", "Luk", "Til luk. / real.", "Maks. op / ned", "Hold", "Kilde"], rows, ["", "l", "", "", "", "", "", "", "l"]));
+      root.append(el("p", "small", "Køb: afkast fra købskurs til lukkekurs og største bevægelse op/ned efter handlen. Salg: realiseret afkast og største bevægelse op/ned efter salget."));
     }
 
     // findings
@@ -96,26 +107,26 @@
       root.append(el("h2", null, "Beslutninger uden handel"));
       const two = el("div", "two2");
       if ((m.unexecuted_approvals || []).length) { const c = el("div"); c.append(el("h3", null, "Godkendt men ikke handlet"),
-        table(["Symbol", "Antal", "Første", "Sidste"], m.unexecuted_approvals.map((u) => [{ t: u.symbol, cls: "l" }, u.count, u.first, u.last]), ["l"])); two.append(c); }
+        table(["Symbol", "Antal", "Første", "Sidste"], plain(m.unexecuted_approvals.map((u) => [{ t: u.symbol, cls: "l" }, u.count, u.first, u.last])), ["l"])); two.append(c); }
       if ((m.blocked_buys || []).length) { const c = el("div"); c.append(el("h3", null, "Blokerede køb"),
-        table(["Symbol", "Antal", "Maks. konf.", "Dagens kurs", "Årsag"], m.blocked_buys.map((b) => [{ t: b.symbol, cls: "l" }, b.count, b.max_conf.toFixed(2), { t: pct(b.day_return), cls: cls(b.day_return) }, { t: b.reason, cls: "l" }]), ["l", "", "", "", "l"])); two.append(c); }
+        table(["Symbol", "Antal", "Maks. konf.", "Dagens kurs"], m.blocked_buys.map((b) => ({ cells: [{ t: b.symbol, cls: "l" }, b.count, b.max_conf.toFixed(2), { t: pct(b.day_return), cls: cls(b.day_return) }], notes: b.reason ? [{ t: b.reason, cls: "rat" }] : [] })), ["l"])); two.append(c); }
       root.append(two);
     }
 
     // open positions
     if ((r.open_positions || []).length) {
       root.append(el("h2", null, "Åbne positioner ved lukning"));
-      root.append(table(["Symbol", "Antal", "Indgang", "Kurs", "Urealiseret"], r.open_positions.map((p) => [{ t: p.symbol, cls: "l" }, Number(p.qty).toFixed(4).replace(/\.?0+$/, ""), px(p.avg_entry), px(p.price), { t: usd(p.unrealized_pl) + " (" + pct(p.unrealized_plpc) + ")", cls: cls(p.unrealized_pl) }]), ["l"]));
+      root.append(table(["Symbol", "Antal", "Indgang", "Kurs", "Urealiseret"], plain(r.open_positions.map((p) => [{ t: p.symbol, cls: "l" }, Number(p.qty).toFixed(4).replace(/\.?0+$/, ""), px(p.avg_entry), px(p.price), { t: usd(p.unrealized_pl) + " (" + pct(p.unrealized_plpc) + ")", cls: cls(p.unrealized_pl) }])), ["l"]));
     }
 
     // health
     const h = r.health || {};
     root.append(el("h2", null, "Systemet i dag"));
-    if ((h.usage || []).length) root.append(table(["Agent", "Kald", "Tokens"], h.usage.map((u) => [{ t: u.agent, cls: "l" }, u.calls.toLocaleString("da-DK"), u.tokens.toLocaleString("da-DK")]), ["l"]));
+    if ((h.usage || []).length) root.append(table(["Agent", "Kald", "Tokens"], plain(h.usage.map((u) => [{ t: u.agent, cls: "l" }, u.calls.toLocaleString("da-DK"), u.tokens.toLocaleString("da-DK")])), ["l"]));
     Object.entries(h.journal || {}).forEach(([k, v]) => {
       if (!v || !(v.warnings || []).length) return;
       root.append(el("h3", null, "Gentagne advarsler — " + k));
-      root.append(table(["Antal", "Niveau", "Besked"], v.warnings.map((w) => [w.count, w.level, { t: w.text, cls: "l" }]), ["", "", "l"]));
+      root.append(table(["Antal", "Niveau", "Besked"], plain(v.warnings.map((w) => [w.count, w.level, { t: w.text, cls: "l" }])), ["", "", "l"]));
     });
     (r.data_quality || []).forEach((n) => root.append(el("p", "note", n)));
     $("stamp").textContent = "Genereret " + new Date(r.generated_at).toLocaleString("da-DK");
