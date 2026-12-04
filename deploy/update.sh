@@ -42,9 +42,7 @@ fi
 # External performance page: refresh the static files (data.json is written by its own timer)
 SITE_DIR="${SITE_DIR:-/var/www/trader}"
 if [ -d "$SITE_DIR" ] && [ -d "$PROJECT_DIR/trader_site/static" ]; then
-    for f in "$PROJECT_DIR"/trader_site/static/*; do
-        [ "$(basename "$f")" = "data.json" ] || cp -f "$f" "$SITE_DIR/"
-    done
+    cp -rf "$PROJECT_DIR"/trader_site/static/. "$SITE_DIR/"      # static files only; data.json and evalueringer/data are written elsewhere
     chown -R trader:trader "$SITE_DIR" 2>/dev/null || true
     echo "Performance page files updated in $SITE_DIR"
 fi

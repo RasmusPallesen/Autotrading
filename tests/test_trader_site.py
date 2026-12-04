@@ -141,7 +141,7 @@ def setup(tmp_path, caddy_valid=True):
         f = bins / n; f.write_text(body); f.chmod(f.stat().st_mode | stat.S_IEXEC)
     env = dict(os.environ, PATH=f"{bins}:{os.environ['PATH']}", ALLOW_NON_ROOT="1", PROJECT_DIR=str(tmp_path / "proj"),
                ENV_FILE=str(tmp_path / "env"), UNIT_DIR=str(tmp_path / "units"), CADDY_DIR=str(tmp_path / "caddy_dir"),
-               SITE_DIR=str(tmp_path / "site"), SYSTEMCTL=str(bins / "systemctl"), LOG_PASSWORD_HASH="$2a$14$PRESET")
+               SITE_DIR=str(tmp_path / "site"), SYSTEMCTL=str(bins / "systemctl"), LOG_PASSWORD_HASH="$2a$14$PRESET", EVAL_PASSWORD_HASH="$2a$14$EVALHASH")
     return env, calls
 
 
@@ -170,10 +170,28 @@ def test_private_install(tmp_path):
     assert "enable --now trader-site-data.timer" in calls.read_text()
 
 
-def test_public_install_has_no_basic_auth(tmp_path):
+def test_public_install_only_protects_the_evaluations(tmp_path):
     env, _ = setup(tmp_path)
-    assert run(env, "--domain", "trader.example.com", "--public").returncode == 0
-    assert "basicauth" not in (tmp_path / "caddy_dir" / "conf.d" / "trader.caddy").read_text()
+    assert run(env, "--domain", "trader.example.com", "--public", "--eval-user", "rasmus").returncode == 0
+    conf = (tmp_path / "caddy_dir" / "conf.d" / "trader.caddy").read_text()
+    assert "basicauth {" not in conf                                   # the site itself is open
+    assert "@evalpath path /evalueringer /evalueringer/*" in conf and "basicauth @evalpath" in conf
+    assert "rasmus $2a$14$EVALHASH" in conf and "/evalueringer/data/*" in conf and "PRESET" not in conf
+
+
+def test_private_install_does_not_need_a_second_login(tmp_path):
+    env, _ = setup(tmp_path)
+    run(env, "--domain", "trader.example.com", "--private")
+    conf = (tmp_path / "caddy_dir" / "conf.d" / "trader.caddy").read_text()
+    assert "@evalpath" not in conf and "EVALHASH" not in conf
+
+
+def test_evaluation_pages_are_copied_and_data_dir_exists(tmp_path):
+    env, _ = setup(tmp_path)
+    (tmp_path / "proj" / "trader_site" / "static" / "evalueringer").mkdir()
+    (tmp_path / "proj" / "trader_site" / "static" / "evalueringer" / "index.html").write_text("<html></html>")
+    run(env, "--domain", "trader.example.com", "--public")
+    assert (tmp_path / "site" / "evalueringer" / "index.html").exists() and (tmp_path / "site" / "evalueringer" / "data").is_dir()
 
 
 def test_switching_from_private_to_public_and_idempotent(tmp_path):

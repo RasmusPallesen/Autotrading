@@ -383,3 +383,23 @@ redone earlier only when new news, filings or insider buys have arrived (it used
 `NEWS_WINDOW_END`, `RESEARCH_PREP_TIME` and `RESEARCH_POST_DELAY_MIN` adjust the times. Restart both services
 (`update.sh --restart`). The first research prep run re-analyses every symbol once (old cache entries are keyed
 differently), so expect one full cycle of calls.
+
+## Daily evaluation agent (`https://trader.hookup.dk/evalueringer/`)
+
+Runs once a day at 16:45 ET (Mon-Fri; holidays skipped via the Alpaca calendar) and:
+1. pulls the day's fills from the broker (including broker-side stop/target fills), pairs each sale with its buy (FIFO, 10-day look-back)
+   and compares every price with the **closing price** (consolidated SIP feed, IEX fallback), the best/worst move after the fill, the day's range and VWAP;
+2. lists what did not become a trade: approved BUYs without an order, blocked BUYs with the stock's day return;
+3. summarises usage and repeated log warnings per agent;
+4. asks the language model (subscription CLI, `LLM_BACKEND_EVALUATOR=cli`) for findings and **ready-to-paste change prompts**; without the model the
+   rule-based flags are still reported;
+5. stores the report in the `evaluations` table, writes the page data to `/var/www/trader/evalueringer/data/`, and emails it (Resend).
+
+```bash
+sudo bash deploy/install_evaluator.sh --email you@example.com      # timer + service
+sudo bash deploy/install_trader_site.sh --domain trader.hookup.dk --private|--public   # page (re-run to publish the new files)
+sudo systemctl start trading-evaluator.service                     # run it now for the latest trading day
+```
+The evaluation pages contain symbols, prices and positions, so `/evalueringer` is **always** behind a login, also when the rest of the
+site is public (`--eval-user`, separate password). Redo a day: `python -m evaluator.run --date 2026-12-03 --force --no-email`.
+The report is only as good as its inputs: one day is a small sample, and the model is told to separate repeated patterns from single observations.
