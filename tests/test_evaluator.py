@@ -307,3 +307,51 @@ def test_bar_source_falls_back_to_iex_and_parses_daily_bars():
     src = sources.BarSource(Client())
     d = src.daily("X", DAY)
     assert d["c"] == 10.0 and d["prev_c"] == 9.0 and src.feed_used == "iex" and len(Client.feeds) == 2
+
+
+def test_sip_request_never_reaches_into_recent_data_and_is_not_retried_when_the_plan_lacks_it():
+    pytest.importorskip("alpaca")
+    seen = []
+
+    class Resp:
+        data = {"X": []}
+
+    class Client:
+        def get_stock_bars(self, req):
+            feed = req.feed.value if hasattr(req.feed, "value") else req.feed
+            end = req.end.replace(tzinfo=timezone.utc) if req.end.tzinfo is None else req.end     # the request stores naive UTC
+            seen.append((feed, end))
+            if feed == "sip" and end > datetime.now(timezone.utc) - timedelta(minutes=15):
+                raise RuntimeError('{"message":"subscription does not permit querying recent SIP data"}')
+            return Resp()
+
+    past_day = (datetime.now(ET) - timedelta(days=5)).date()
+    src = sources.BarSource(Client())
+    src.minute("X", past_day)                              # a day in the past: SIP is fine
+    assert seen[0][0] == "sip" and src.feed_used == "sip"
+    future_day = (datetime.now(ET) + timedelta(days=1)).date()
+    src2 = sources.BarSource(Client())
+    seen.clear()
+    src2.daily("X", future_day)                            # end would be in the future: clamped, so no refusal
+    assert all(end <= datetime.now(timezone.utc) - timedelta(minutes=15) for feed, end in seen if feed == "sip")
+
+
+def test_plan_without_sip_switches_to_iex_once():
+    pytest.importorskip("alpaca")
+    feeds = []
+
+    class Resp:
+        data = {"X": []}
+
+    class Client:
+        def get_stock_bars(self, req):
+            feed = req.feed.value if hasattr(req.feed, "value") else req.feed
+            feeds.append(feed)
+            if feed == "sip":
+                raise RuntimeError("subscription does not permit querying recent SIP data")
+            return Resp()
+
+    past_day = (datetime.now(ET) - timedelta(days=5)).date()
+    src = sources.BarSource(Client())
+    src.minute("X", past_day); src.minute("Y", past_day); src.daily("X", past_day)
+    assert feeds == ["sip", "iex", "iex", "iex"] and src.feed_used == "iex"

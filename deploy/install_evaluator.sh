@@ -16,7 +16,7 @@
 #   - trading-evaluator.service (oneshot, user `trader`, may read the journal for the warning summary)
 #   - trading-evaluator.timer: Mon-Fri 16:45 America/New_York; a missed run is caught up after a reboot.
 #     Holidays are skipped by the program itself (Alpaca calendar).
-#   - LLM_BACKEND_EVALUATOR=cli in .env_trading when you have not chosen a backend (subscription, no API cost)
+#   - LLM_BACKEND_EVALUATOR=cli in .env_trading unless you set it yourself (subscription, no API cost)
 # Run it by hand:   sudo -u trader bash -c 'cd /home/trader/autotrading && set -a && . ../.env_trading && set +a &&
 #                   .venv/bin/python -m evaluator.run --force --no-email'      (add --dry-run to only print)
 # The trader site (deploy/install_trader_site.sh) must be installed to show the page.
@@ -69,7 +69,7 @@ if [ -n "$EMAIL" ]; then
     echo "export EVALUATOR_EMAIL_TO=\"$EMAIL\"" >> "$ENV_FILE.new"
     cat "$ENV_FILE.new" > "$ENV_FILE"; rm -f "$ENV_FILE.new"
 fi
-if ! grep -qE '^(export )?(LLM_BACKEND_EVALUATOR|LLM_BACKEND)=' "$ENV_FILE"; then
+if ! grep -qE '^(export )?LLM_BACKEND_EVALUATOR=' "$ENV_FILE"; then
     echo 'export LLM_BACKEND_EVALUATOR="cli"' >> "$ENV_FILE"
     echo "Set LLM_BACKEND_EVALUATOR=cli (subscription)."
 fi

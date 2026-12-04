@@ -239,7 +239,10 @@ def main(argv=None) -> int:
     result = None
     if not args.no_llm:
         from llm import LLMClient
-        llm = LLMClient("evaluator", default_model=os.getenv("EVALUATOR_MODEL", "claude-sonnet-4-6"), trade_store=trade_store)
+        # Subscription CLI unless you chose otherwise for this agent (LLM_BACKEND_EVALUATOR): the generic
+        # LLM_BACKEND default is the paid API, which is not what this agent should silently use.
+        llm = LLMClient("evaluator", default_model=os.getenv("EVALUATOR_MODEL", "claude-sonnet-4-6"), trade_store=trade_store,
+                        backend=(os.getenv("LLM_BACKEND_EVALUATOR") or "cli").strip().lower())
         result = analysis.analyse(llm, os.getenv("EVALUATOR_MODEL", "claude-sonnet-4-6"), report, previous)
     report["analysis"] = result or analysis.rules_analysis(report)
     merge_reviews(report, report["analysis"])
