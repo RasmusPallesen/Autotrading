@@ -10,7 +10,7 @@ import signal
 import sys
 import time
 from typing import Optional
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import config
 from agent.decision_engine import AIDecisionEngine
@@ -262,13 +262,105 @@ def _mark_sold(symbol: str) -> None:
     _recent_sells[symbol] = time.time()
 
 
-def _in_reentry_cooldown(symbol: str) -> bool:
+def cooldown_remaining(symbol: str):
+    """(seconds left, name) of the longest active re-entry cooldown, or None. Two separate trackers:
+    REENTRY_COOLDOWN (30 min, software stop-outs) and MODEL_SELL_COOLDOWN (60 min, ANY sale of the symbol)."""
     now = time.time()
+    left = []
     ts = _recent_stopouts.get(symbol)
-    if ts is not None and (now - ts) < REENTRY_COOLDOWN:
-        return True
+    if ts is not None and now - ts < REENTRY_COOLDOWN:
+        left.append((REENTRY_COOLDOWN - (now - ts), "REENTRY_COOLDOWN"))
     ts = _recent_sells.get(symbol)
-    return ts is not None and (now - ts) < MODEL_SELL_COOLDOWN
+    if ts is not None and now - ts < MODEL_SELL_COOLDOWN:
+        left.append((MODEL_SELL_COOLDOWN - (now - ts), "MODEL_SELL_COOLDOWN"))
+    if not left:
+        return None
+    secs, name = max(left)
+    return int(secs), name
+
+
+def _in_reentry_cooldown(symbol: str) -> bool:
+    return cooldown_remaining(symbol) is not None
+
+
+_broker_sells_checked = 0.0
+
+
+def refresh_recent_sells(executor, max_age: float = 30.0, force: bool = False) -> None:
+    """Pull the broker's recent sell fills into _recent_sells. The in-memory tracker only knew about sales this process
+    made itself: it was empty after a restart and never saw broker-side stop/target fills or sales you made by hand."""
+    global _broker_sells_checked
+    if not force and time.time() - _broker_sells_checked < max_age:
+        return
+    _broker_sells_checked = time.time()
+    try:
+        for sym, ts in executor.recent_sell_fills(MODEL_SELL_COOLDOWN).items():
+            if ts > _recent_sells.get(sym, 0):
+                _recent_sells[sym] = ts
+    except Exception as e:
+        logger.debug("Could not read recent sell fills from the broker: %s", e)
+
+
+def seed_recent_sells(store, executor) -> None:
+    """Start-up: rebuild the sale tracker from our own executions table and the broker's fills."""
+    try:
+        since = datetime.now(timezone.utc) - timedelta(seconds=MODEL_SELL_COOLDOWN)
+        rows = store._fetchall("SELECT symbol, MAX(ts) AS ts FROM executions WHERE side = 'SELL' AND ts >= %s GROUP BY symbol",
+                               (since.isoformat(),))
+        for r in rows:
+            t = _to_epoch(r["ts"])
+            if t and t > _recent_sells.get(r["symbol"], 0):
+                _recent_sells[r["symbol"]] = t
+    except Exception as e:
+        logger.warning("Could not seed the sale tracker from the executions table: %s", e)
+    refresh_recent_sells(executor, force=True)
+    if _recent_sells:
+        logger.info("Re-entry tracker seeded: %s", {k: f"{int(time.time() - v)}s ago" for k, v in _recent_sells.items()})
+
+
+def _to_epoch(v) -> Optional[float]:
+    try:
+        d = v if isinstance(v, datetime) else datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+    except Exception:
+        return None
+
+
+def buy_blocked_by_cooldown(symbol: str, executor=None, tag: str = "") -> bool:
+    """True (and logged with the time left) when a BUY of `symbol` is still inside a re-entry cooldown."""
+    if executor is not None:
+        refresh_recent_sells(executor)
+    left = cooldown_remaining(symbol)
+    if not left:
+        return False
+    logger.info("%s[%s] BUY blocked: %s active for %s, %ds remaining", f"{tag} " if tag else "", symbol, left[1], symbol, left[0])
+    return True
+
+
+# A model-driven SELL right after the buy only pays the spread (ANT 4 Dec: bought 12:12, sold 12:15, 0.0%). Stops, targets,
+# rotation of a clearly losing holding and bad news are not affected. MIN_HOLD_BEFORE_MODEL_SELL=0 switches it off.
+MIN_HOLD_BEFORE_MODEL_SELL = int(_os.getenv("MIN_HOLD_BEFORE_MODEL_SELL", "1800"))
+MIN_HOLD_LOSS_BYPASS = -0.03
+
+
+def model_sell_too_early(symbol: str, position: dict, store, source: str = "model") -> bool:
+    if MIN_HOLD_BEFORE_MODEL_SELL <= 0 or source == "news_hot":
+        return False
+    try:
+        if float((position or {}).get("unrealized_plpc") or 0) <= MIN_HOLD_LOSS_BYPASS:
+            return False                                  # a real loss may be cut at once
+        entry = store.get_symbol_history(symbol, held=True).get("entry_ts")
+    except Exception:
+        return False
+    t = _to_epoch(entry) if entry else None
+    if t is None:
+        return False
+    age = time.time() - t
+    if age >= MIN_HOLD_BEFORE_MODEL_SELL:
+        return False
+    logger.info("[%s] SELL ignored (%s): held only %d min, minimum %d min before a model-driven sale",
+                symbol, source, age // 60, MIN_HOLD_BEFORE_MODEL_SELL // 60)
+    return True
 
 
 # Do not buy what has already run up today (the model was told to be careful but still wrote
@@ -761,6 +853,8 @@ def execute_opportunity_sell(
         return positions, positions_map
 
     # PDT guard: don't sell a position opened today — that's a day trade
+    if model_sell_too_early(weakest["symbol"], positions_map.get(weakest["symbol"]) or weakest, store, "rotation"):
+        return positions, positions_map
     if store and store.bought_today(weakest["symbol"]):
         logger.info(
             "[%s] Opportunity sell skipped — position opened today (PDT protection)",
@@ -1500,11 +1594,7 @@ def run_loop(
                 continue
 
             # Anti-churn: don't re-buy a symbol we just stopped out of.
-            if _in_reentry_cooldown(decision.symbol):
-                logger.info(
-                    "[%s] BUY skipped -- re-entry cooldown after recent stop-out",
-                    decision.symbol,
-                )
+            if buy_blocked_by_cooldown(decision.symbol, executor, "[SWEEP]"):
                 continue
 
             if chase_blocked(decision.symbol, data_fetcher):
@@ -1547,6 +1637,8 @@ def run_loop(
                 # Lock guard: user has locked this position from the dashboard
                 if decision.symbol in locked_symbols:
                     logger.info("[%s] SELL skipped — locked by user", decision.symbol)
+                    continue
+                if model_sell_too_early(decision.symbol, existing, store, "sweep"):
                     continue
                 # PDT guard: don't sell a position opened today
                 if store and store.bought_today(decision.symbol):
@@ -1725,8 +1817,7 @@ def run_mini_loop(
         )
 
         _atr = _risk_atr(symbol, data_fetcher) if decision.action == "BUY" else (snapshot.atr_14 if snapshot else None)
-        if decision.action == "BUY" and _in_reentry_cooldown(symbol):
-            logger.info("[MINI] %s BUY skipped — re-entry cooldown after a recent sale/stop-out", symbol)
+        if decision.action == "BUY" and buy_blocked_by_cooldown(symbol, executor, "[MINI]"):
             continue
         verdict = risk.check(
             decision, portfolio, positions,
@@ -1743,6 +1834,8 @@ def run_mini_loop(
         if decision.action == "SELL" and symbol in positions_map:
             if symbol in locked_symbols:
                 logger.info("[%s] [MINI] SELL skipped — locked by user", symbol)
+                continue
+            if model_sell_too_early(symbol, positions_map[symbol], store, "mini"):
                 continue
             result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
             if sell_filled(result):
@@ -1917,8 +2010,7 @@ def _drain_hot_queue(
 
             # Apply regime filter to BUYs — read cached value (no extra API call)
             if decision.action == "BUY":
-                if _in_reentry_cooldown(symbol):
-                    logger.debug("[HOT PATH] BUY %s skipped — re-entry cooldown after stop-out", symbol)
+                if buy_blocked_by_cooldown(symbol, executor, "[HOT PATH]"):
                     continue
                 _hot_regime = _regime_cache[0]
                 if _hot_regime == "BLOCKED":
@@ -1968,6 +2060,8 @@ def _drain_hot_queue(
                         logger.info("[%s] [HOT PATH] SELL skipped — locked by user", symbol)
                     elif not is_market_open():
                         logger.info("[%s] [HOT PATH] SELL skipped — held-position sells only during market hours", symbol)
+                    elif model_sell_too_early(symbol, positions_map[symbol], store, "hot_bar"):
+                        pass
                     else:
                         result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
                         if sell_filled(result):
@@ -2156,8 +2250,7 @@ def _drain_news_signals(
         if decision.action == "BUY" and symbol not in positions_map:
             if executor.is_pdt_blocked:
                 continue
-            if _in_reentry_cooldown(symbol):
-                logger.info("[NEWS HOT] %s BUY skipped — re-entry cooldown after stop-out", symbol)
+            if buy_blocked_by_cooldown(symbol, executor, "[NEWS HOT]"):
                 continue
             # Chase guard — skip if the stock has already run up too far today.
             try:
@@ -2362,6 +2455,7 @@ def main():
     ai_engine.set_daily_provider(
         lambda sym: (data_fetcher.get_daily_context(sym), data_fetcher.get_daily_context("SPY"))
     )
+    seed_recent_sells(store, executor)
     global _fractional_checker, _budget
     from common.token_budget import TokenBudget, trade_store_counter
     _budget = TokenBudget(trade_store_counter(store, "trading"))
