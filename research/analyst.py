@@ -24,7 +24,10 @@ logger = logging.getLogger(__name__)
 
 # How long a cached analysis is considered fresh.
 # After this, the symbol is re-analysed even if article titles haven't changed.
-ANALYSIS_CACHE_TTL_HOURS = int(os.getenv("ANALYSIS_CACHE_TTL_HOURS", "4"))
+# Maximum age of a cached verdict. A symbol is re-analysed earlier only when NEW material items
+# (news, filings, insider buys) have arrived since; it used to be re-analysed for every symbol at
+# every 4-hour bucket boundary whether or not anything had changed.
+ANALYSIS_CACHE_TTL_HOURS = int(os.getenv("ANALYSIS_CACHE_TTL_HOURS", "10"))
 
 
 # ── Simple disk cache ──────────────────────────────────────────────────────────
@@ -60,10 +63,9 @@ def _save_cache(cache: dict):
 
 
 def _make_key(symbol: str, items) -> str:
-    # Key on symbol + 4-hour time bucket so the same symbol always hits
-    # cache within the same window, regardless of changing news headlines.
-    bucket = int(datetime.now(timezone.utc).timestamp() // (ANALYSIS_CACHE_TTL_HOURS * 3600))
-    return hashlib.md5(f"{symbol}|{bucket}".encode()).hexdigest()
+    # One entry per symbol; its age (ANALYSIS_CACHE_TTL_HOURS) and new material items decide
+    # whether it is reused. (Was symbol + 4-hour bucket: every symbol was redone at each boundary.)
+    return symbol
 
 
 def _is_cache_entry_fresh(entry: dict) -> bool:

@@ -365,3 +365,21 @@ Alpaca allows no bracket on fractional orders, so these positions have **no brok
   position with at least one whole share gets a stop for the whole shares only.
 Set `FRACTIONAL_BUYS=0` in `.env_trading` (and restart `trading-live`) to go back to whole shares only.
 `SPCX` (SpaceX, Nasdaq) and `ANT` (Anthropic, Nasdaq) were added to `watchlist.json` (57 symbols).
+
+## When the news and research agents work
+
+The two agents stay running as services but only spend LLM calls inside their windows, driven by the Alpaca
+market calendar (holidays and early closes included):
+
+| Agent | Active | Notes |
+|---|---|---|
+| News | 04:00-20:00 ET on trading days | Outside the window stories are dropped (the stream has no history). |
+| Research | prep run 07:30 ET, normal cycles 09:30-close, one run at close + 30 min | Idle otherwise, including weekends. |
+| Trading | 09:00-16:00 ET (`install_live_schedule.sh`) | |
+
+The analysis cache is now one entry per symbol, re-used for up to 10 hours (`ANALYSIS_CACHE_TTL_HOURS`) and
+redone earlier only when new news, filings or insider buys have arrived (it used to redo every symbol at each
+4-hour boundary). `SCHEDULE_ENABLED=0` in `.env_trading` restores the old 24/7 behaviour; `NEWS_WINDOW_START` /
+`NEWS_WINDOW_END`, `RESEARCH_PREP_TIME` and `RESEARCH_POST_DELAY_MIN` adjust the times. Restart both services
+(`update.sh --restart`). The first research prep run re-analyses every symbol once (old cache entries are keyed
+differently), so expect one full cycle of calls.
