@@ -428,6 +428,26 @@ class AlpacaExecutor:
             )
         return result
 
+    def recent_sell_fills(self, within_seconds: int) -> dict:
+        """{symbol: epoch seconds of its latest sell fill} within the window - agent sales, broker-side stop/target
+        legs, protective stops and manual sales alike. Bracket legs are submitted with the entry, so the order list
+        is read over several days and filtered by FILL time."""
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        orders = self.client.get_orders(self._GetOrdersRequest(
+            status=self._QueryOrderStatus.CLOSED, after=now - timedelta(days=5), limit=500, nested=False))
+        out: dict = {}
+        for o in orders:
+            try:
+                if self._enum_value(o.side) != "sell" or float(o.filled_qty or 0) <= 0 or o.filled_at is None:
+                    continue
+                ts = o.filled_at if o.filled_at.tzinfo else o.filled_at.replace(tzinfo=timezone.utc)
+                if (now - ts).total_seconds() <= within_seconds and ts.timestamp() > out.get(o.symbol, 0):
+                    out[o.symbol] = ts.timestamp()
+            except Exception:
+                continue
+        return out
+
     def is_fractionable(self, symbol: str) -> bool:
         """True when the broker lists `symbol` as tradable and fractionable. Cached; fails closed
         (a lookup error means no fractional order). New listings are often not fractionable yet."""

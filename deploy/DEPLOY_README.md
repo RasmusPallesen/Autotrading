@@ -417,3 +417,12 @@ The subscription has a usage limit shared by all agents (and your own use). On 4
 - Stops, targets and broker orders never use the model (`_check_software_stops` has no LLM access; a test enforces this), so a paused or exhausted
   LLM costs discretionary entries and exits only. Retrying a usage limit with a short back-off would not help (the limit lasts hours; the client already
   pauses the CLI for 30 minutes).
+
+## Re-entry cooldown and minimum hold
+
+- `MODEL_SELL_COOLDOWN` (60 min after ANY sale of a symbol) and `REENTRY_COOLDOWN` (30 min after a software stop-out) are two trackers; both are
+  checked before every BUY (sweep, mini loop, hot path, news path). A blocked buy logs `MODEL_SELL_COOLDOWN active for X, 1800s remaining`.
+- The tracker is rebuilt at start-up from the `executions` table and the broker's sell fills, and refreshed from the broker (max every 30 s) when a buy is
+  attempted, so a restart, a broker-side stop/target fill or a manual sale also starts the cooldown.
+- `MIN_HOLD_BEFORE_MODEL_SELL` (default 1800 s, `0` = off): a SELL decided by the model within 30 minutes of the buy is ignored (sweep, mini loop, hot path,
+  rotation). Not affected: stops and targets, news-triggered sells, and a holding that is already down 3 % or more.
