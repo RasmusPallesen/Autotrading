@@ -39,10 +39,13 @@ def test_install_writes_service_timer_and_enables_it(tmp_path):
     assert "enable --now trading-evaluator.timer" in calls.read_text()
 
 
-def test_existing_backend_choice_is_respected_and_idempotent(tmp_path):
-    env, _ = setup(tmp_path, env_text='export LLM_BACKEND="hybrid"\nexport RESEND_API_KEY="k"\n')
+def test_cli_is_set_even_when_a_global_backend_exists_and_own_choice_is_respected(tmp_path):
+    env, _ = setup(tmp_path, env_text='export LLM_BACKEND="api"\nexport RESEND_API_KEY="k"\n')
     assert run(env).returncode == 0 and run(env).returncode == 0
-    assert "LLM_BACKEND_EVALUATOR" not in (tmp_path / "env").read_text()
+    assert (tmp_path / "env").read_text().count('LLM_BACKEND_EVALUATOR="cli"') == 1          # added once, idempotent
+    env, _ = setup(tmp_path / "own", env_text='export LLM_BACKEND_EVALUATOR="hybrid"\nexport RESEND_API_KEY="k"\n')
+    run(env)
+    assert 'LLM_BACKEND_EVALUATOR="cli"' not in (tmp_path / "own" / "env").read_text()
 
 
 def test_warns_when_email_cannot_be_sent(tmp_path):

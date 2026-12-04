@@ -111,19 +111,34 @@ class BarSource:
             data_client = StockHistoricalDataClient(config.alpaca.api_key, config.alpaca.secret_key)
         self.client, self.feeds, self.feed_used = data_client, list(feeds), None
 
+    SIP_DELAY = timedelta(minutes=16)      # the free plan serves consolidated data only when it is older than 15 minutes
+
     def _request(self, symbol, timeframe, start, end):
         from alpaca.data.requests import StockBarsRequest
         last = None
         for feed in self.feeds:
+            req_end = end
+            if feed == "sip":
+                if getattr(self, "_sip_blocked", False):
+                    continue
+                req_end = min(end, datetime.now(timezone.utc) - self.SIP_DELAY)   # a request reaching into "recent" data is refused
+                if start >= req_end:
+                    continue
             try:
                 resp = self.client.get_stock_bars(StockBarsRequest(
-                    symbol_or_symbols=symbol, timeframe=timeframe, start=start, end=end, feed=feed))
+                    symbol_or_symbols=symbol, timeframe=timeframe, start=start, end=req_end, feed=feed))
                 self.feed_used = self.feed_used or feed
                 data = getattr(resp, "data", resp)
                 return list(data.get(symbol, [])), feed
             except Exception as e:
                 last = e
-                logger.info("Bars for %s via %s failed (%s)", symbol, feed, e)
+                if feed == "sip" and "subscription" in str(e).lower():
+                    self._sip_blocked = True            # no point asking again for every symbol
+                    logger.info("SIP data is not included in this Alpaca plan - using IEX (%s)", e)
+                else:
+                    logger.debug("Bars for %s via %s failed (%s)", symbol, feed, e)
+        if last is None:
+            last = RuntimeError(f"no bar feed available for {symbol}")
         raise last
 
     def daily(self, symbol: str, day: date) -> Optional[dict]:
