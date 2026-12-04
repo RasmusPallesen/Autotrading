@@ -242,7 +242,10 @@ def main(argv=None) -> int:
         # Subscription CLI unless you chose otherwise for this agent (LLM_BACKEND_EVALUATOR): the generic
         # LLM_BACKEND default is the paid API, which is not what this agent should silently use.
         llm = LLMClient("evaluator", default_model=os.getenv("EVALUATOR_MODEL", "claude-sonnet-4-6"), trade_store=trade_store,
-                        backend=(os.getenv("LLM_BACKEND_EVALUATOR") or "cli").strip().lower())
+                        backend=(os.getenv("LLM_BACKEND_EVALUATOR") or "cli").strip().lower(),
+                        # one long call per day: the default 90 s (made for trading decisions) is too short for a
+                        # full day's analysis, and a timeout here must not pause the CLI for the trading agents
+                        cli_timeout=int(os.getenv("EVALUATOR_LLM_TIMEOUT", "600")), trip_on_timeout=False)
         result = analysis.analyse(llm, os.getenv("EVALUATOR_MODEL", "claude-sonnet-4-6"), report, previous)
     report["analysis"] = result or analysis.rules_analysis(report)
     merge_reviews(report, report["analysis"])
