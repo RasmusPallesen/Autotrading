@@ -310,11 +310,17 @@ def _make_news_handler(
     trade_store: TradeStore,
     seen_ids: set,
     data_fetcher=None,
+    window_open=None,
 ):
-    """Return the async callback that fires for each incoming news article."""
+    """Return the async callback that fires for each incoming news article.
+
+    `window_open` (callable -> bool) is the schedule: outside it articles are dropped before the
+    keyword filter and the LLM, so no tokens are spent (and they are not marked as seen)."""
 
     async def _on_news(article) -> None:
         try:
+            if window_open is not None and not window_open():
+                return
             article_id = str(getattr(article, "id", "") or "")
             if article_id and article_id in seen_ids:
                 return
@@ -464,7 +470,7 @@ def main() -> None:
     logger.info("  Min keyword score:    %d", MIN_KEYWORD_SCORE)
     logger.info("  Max tickers/article:  %d", MAX_TICKERS_PER_ARTICLE)
     logger.info("  Article fetch:        enabled (timeout=%ds)", ARTICLE_FETCH_TIMEOUT)
-    logger.info("  Subscription:         * (all US market news, 24/7)")
+    logger.info("  Subscription:         * (all US market news; analysed only inside the schedule window)")
 
     research_store = ResearchStore()
     trade_store    = TradeStore()
@@ -488,9 +494,16 @@ def main() -> None:
     signal.signal(signal.SIGINT,  _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
+    from common.market_schedule import MarketCalendar, news_window_open, schedule_enabled
+    window_open = None
+    if schedule_enabled():
+        calendar = MarketCalendar()
+        window_open = lambda: news_window_open(*calendar.now_info())
+        logger.info("  Schedule:             active 04:00-20:00 ET on trading days (SCHEDULE_ENABLED=0 for 24/7)")
     handler = _make_news_handler(
         llm, research_store, trade_store, seen_ids,
         data_fetcher=data_fetcher,
+        window_open=window_open,
     )
 
     reconnect_delay = 10

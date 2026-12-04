@@ -826,7 +826,7 @@ def main():
     logger.info(
         "  Cache TTLs: earnings=%dh | insider=%dh | IV=daily | analysis=%sh",
         EARNINGS_CACHE_TTL_HOURS, INSIDER_CACHE_TTL_HOURS,
-        os.getenv("ANALYSIS_CACHE_TTL_HOURS", "4"),
+        os.getenv("ANALYSIS_CACHE_TTL_HOURS", "10"),
     )
 
     trade_store           = TradeStore()
@@ -871,11 +871,36 @@ def main():
     _last_deep_research = None  # Track when last full research cycle ran
     _research_signals_map = {}
 
+    # Schedule: prep run before the open, normal cycles in the session, one run after the close, idle
+    # otherwise (see common/market_schedule.py). SCHEDULE_ENABLED=0 restores the old 24/7 loop.
+    from common.market_schedule import MarketCalendar, research_action, schedule_enabled
+    _scheduled = schedule_enabled()
+    _calendar = MarketCalendar() if _scheduled else None
+    _prep_done_for = None
+    _post_done_for = None
+    if _scheduled:
+        logger.info("Schedule: prep 07:30 ET, session cycles 09:30-close, post run close+30 min; idle otherwise")
+
     logger.info("All monitors initialised — entering research loop")
 
     while running:
         now = datetime.now(timezone.utc)
         logger.debug("[LOOP] Starting loop iteration")
+
+        action, now_et = "session", None
+        if _scheduled:
+            now_et, _day = _calendar.now_info()
+            action = research_action(now_et, _day,
+                                     prep_done=_prep_done_for == now_et.date(),
+                                     post_done=_post_done_for == now_et.date())
+            if action == "idle":
+                logger.debug("[SCHEDULE] idle - outside the research windows")
+                for _ in range(60):          # 5 minutes, but stay responsive to shutdown
+                    if not running:
+                        break
+                    time.sleep(5)
+                continue
+            logger.info("[SCHEDULE] %s run (%s ET)", action, now_et.strftime("%a %H:%M"))
 
         # Universe scan — runs every 5 minutes during market hours
         # Discovers previously unknown momentum stocks for intraday monitoring
@@ -966,6 +991,7 @@ def main():
 
         # Decide: full research cycle or fast intraday-only?
         should_run_deep = (
+            action in ("prep", "post") or
             _last_deep_research is None or
             (now - _last_deep_research).total_seconds() >= RESEARCH_INTERVAL
         )
@@ -991,8 +1017,16 @@ def main():
                 )
                 _hot_news_symbols = []  # Consumed — reset until next news scan
                 _last_deep_research = datetime.now(timezone.utc)
+                if action == "prep":
+                    _prep_done_for = now_et.date()
+                elif action == "post":
+                    _post_done_for = now_et.date()
             except Exception as e:
                 logger.exception("Unhandled error in deep research cycle: %s", e)
+                if action == "prep":
+                    _prep_done_for = now_et.date()      # do not retry in a tight loop; the next window tries again
+                elif action == "post":
+                    _post_done_for = now_et.date()
         else:
             # FAST CYCLE: Intraday momentum detection only (3-min refresh)
             try:
@@ -1006,7 +1040,9 @@ def main():
             except Exception as e:
                 logger.exception("Unhandled error in fast intraday cycle: %s", e)
 
-        if running:
+        if running and _scheduled and action in ("prep", "post"):
+            time.sleep(5)          # run is done; the next iteration goes idle until the next window
+        elif running:
             if is_market_open():
                 # Next cycle: fast intraday (every 3 min), or slow if 15 min elapsed
                 interval = INTRADAY_INTERVAL
