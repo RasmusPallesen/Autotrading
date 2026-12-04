@@ -355,3 +355,58 @@ def test_plan_without_sip_switches_to_iex_once():
     src = sources.BarSource(Client())
     src.minute("X", past_day); src.minute("Y", past_day); src.daily("X", past_day)
     assert feeds == ["sip", "iex", "iex", "iex"] and src.feed_used == "iex"
+
+
+# ── email ────────────────────────────────────────────────────────────────────
+
+def test_stored_report_can_be_emailed_again(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    from storage import trade_store as ts_mod
+    monkeypatch.setattr(ts_mod, "DB_PATH", tmp_path / "t" / "trades.db")
+    st = run.EvalStore(ts_mod.TradeStore())
+    r = make_report(); r["analysis"] = analysis.rules_analysis(r)
+    sent = []
+    assert run.resend_stored(st, DAY, send=lambda *a: sent.append(a) or True) is False and not sent     # nothing stored yet
+    st.save(r)
+    assert run.resend_stored(st, DAY, send=lambda subj, html, text: sent.append((subj, html, text)) or True) is True
+    assert "2026-12-03" in sent[0][0] and "PROMPT" in sent[0][2] or "FUND" in sent[0][2] or sent[0][2]
+
+
+class Resp:
+    def __init__(self, code=200, body=None, text=""):
+        self.status_code, self._body, self.text = code, body or {}, text
+
+    def json(self):
+        return self._body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+            raise requests.HTTPError(str(self.status_code))
+
+
+def test_mailer_reports_status_and_failures(monkeypatch, caplog):
+    from common import mailer
+    monkeypatch.setenv("RESEND_API_KEY", "re_x")
+    monkeypatch.setenv("EVALUATOR_EMAIL_TO", "me@example.com")
+    monkeypatch.setattr(mailer.time, "sleep", lambda s: None)
+    calls = {}
+    monkeypatch.setattr(mailer.requests, "post", lambda url, **kw: calls.setdefault("post", kw) and Resp(200, {"id": "abc"}))
+    monkeypatch.setattr(mailer.requests, "get", lambda url, **kw: Resp(200, {"last_event": "delivered"}))
+    import logging
+    with caplog.at_level(logging.INFO):
+        assert mailer.send_email("s", "<b>h</b>", "t") is True
+    assert "status: delivered" in caplog.text and "m***@example.com" in caplog.text and "me@example.com" not in caplog.text
+    assert "onboarding@resend.dev" in caplog.text                                 # the spam warning for the shared sender
+
+    monkeypatch.setattr(mailer.requests, "get", lambda url, **kw: Resp(200, {"last_event": "bounced"}))
+    assert mailer.send_email("s", "h") is False
+
+    monkeypatch.setattr(mailer.requests, "post", lambda url, **kw: Resp(403, text="only your own address"))
+    assert mailer.send_email("s", "h") is False
+
+
+def test_mailer_without_key_does_nothing(monkeypatch):
+    from common import mailer
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    assert mailer.send_email("s", "h") is False

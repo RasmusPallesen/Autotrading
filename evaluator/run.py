@@ -177,6 +177,17 @@ def target_day(calendar, now: Optional[datetime] = None, post_delay_min: int = 3
     return d
 
 
+def resend_stored(estore: "EvalStore", day: date, send=None) -> bool:
+    """Email the already stored report for `day` (no recomputation, no model call)."""
+    report = next((r for r in estore.load_all() if r["date"] == day.isoformat()), None)
+    if report is None:
+        logger.error("No stored report for %s - run the evaluation first", day)
+        return False
+    if send is None:
+        from common.mailer import send_email as send
+    return bool(send(render.email_subject(report), render.email_html(report), render.email_text(report)))
+
+
 # ── main ─────────────────────────────────────────────────────────────────────
 
 def main(argv=None) -> int:
@@ -184,6 +195,7 @@ def main(argv=None) -> int:
     ap.add_argument("--date")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--no-email", action="store_true")
+    ap.add_argument("--email-only", action="store_true", help="send the stored report for the day by email again; compute nothing")
     ap.add_argument("--no-llm", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--site-dir", default=os.getenv("EVALUATOR_SITE_DIR", "/var/www/trader"))
@@ -205,6 +217,8 @@ def main(argv=None) -> int:
 
     trade_store = TradeStore()
     estore = EvalStore(trade_store)
+    if args.email_only:
+        return 0 if resend_stored(estore, day) else 1
     if estore.exists(day) and not args.force and not args.dry_run:
         logger.info("%s has already been evaluated (use --force to redo it)", day)
         return 0
@@ -260,7 +274,9 @@ def main(argv=None) -> int:
                 len(report["analysis"]["findings"]), len(report["analysis"]["prompts"]))
     if not args.no_email:
         from common.mailer import send_email
-        send_email(render.email_subject(report), render.email_html(report), render.email_text(report))
+        if not send_email(render.email_subject(report), render.email_html(report), render.email_text(report)):
+            logger.error("The report is published but the email was NOT delivered - see the lines above. "
+                         "Resend it with: python -m evaluator.run --date %s --email-only", day)
     return 0
 
 
