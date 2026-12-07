@@ -162,6 +162,9 @@ SECTOR_MAP = {
     "AAPL": "GENERAL", "TSLA": "GENERAL", "COIN": "GENERAL", "MSTR": "GENERAL",
 }
 
+RESEARCH_SUMMARY_CHARS = 600                                  # ~150 tokens: the research summary can be long
+PROMPT_WARN_TOKENS = int(__import__("os").getenv("LLM_PROMPT_WARN_TOKENS", "2500"))   # a normal user prompt is ~1,000 tokens
+
 PREFERRED_SECTORS = {"AI_CHIPS", "AI_SOFTWARE", "GREEN_ENERGY", "MEDTECH", "BIOTECH", "DRONE"}
 
 
@@ -470,7 +473,7 @@ class AIDecisionEngine:
             sentiment = research_signal.get("sentiment", "NEUTRAL")
             action = research_signal.get("recommended_action", "HOLD")
             sig_type = research_signal.get("signal_type", "FUNDAMENTAL")
-            summary = research_signal.get("summary", "")
+            summary = str(research_signal.get("summary", "") or "")[:RESEARCH_SUMMARY_CHARS]
             key_points = research_signal.get("key_points") or []
             risk_factors = research_signal.get("risk_factors") or []
             lines += [
@@ -502,7 +505,11 @@ class AIDecisionEngine:
         lines += self._politician_prompt_lines(snapshot.symbol)
 
         lines.append("\nProvide your trade decision as JSON only.")
-        return "\n".join(lines)
+        prompt = "\n".join(lines)
+        est_tokens = len(prompt) // 4
+        if est_tokens > PROMPT_WARN_TOKENS:
+            logger.warning("[%s] decision prompt is ~%d tokens (warn at %d): check the optional blocks", snapshot.symbol, est_tokens, PROMPT_WARN_TOKENS)
+        return prompt
 
     def _parse_response(self, raw: str, symbol: str) -> TradeDecision:
         try:

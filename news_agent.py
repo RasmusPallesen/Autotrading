@@ -311,6 +311,7 @@ def _make_news_handler(
     seen_ids: set,
     data_fetcher=None,
     window_open=None,
+    llm_ok=None,
 ):
     """Return the async callback that fires for each incoming news article.
 
@@ -321,6 +322,8 @@ def _make_news_handler(
         try:
             if window_open is not None and not window_open():
                 return
+            if llm_ok is not None and not llm_ok():
+                return          # CLI paused or daily budget used up: nothing is analysed, nothing is marked as seen
             article_id = str(getattr(article, "id", "") or "")
             if article_id and article_id in seen_ids:
                 return
@@ -500,10 +503,14 @@ def main() -> None:
         calendar = MarketCalendar()
         window_open = lambda: news_window_open(*calendar.now_info())
         logger.info("  Schedule:             active 04:00-20:00 ET on trading days (SCHEDULE_ENABLED=0 for 24/7)")
+    from common.llm_gate import make_budget, make_gate
+    _news_budget = make_budget("news_agent", trade_store)
+    logger.info("  Daily token budget:   %s (NEWS_DAILY_TOKEN_BUDGET)", f"{_news_budget.budget:,}")
     handler = _make_news_handler(
         llm, research_store, trade_store, seen_ids,
         data_fetcher=data_fetcher,
         window_open=window_open,
+        llm_ok=make_gate("news_agent", _news_budget),
     )
 
     reconnect_delay = 10

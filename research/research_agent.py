@@ -878,6 +878,10 @@ def main():
     _calendar = MarketCalendar() if _scheduled else None
     _prep_done_for = None
     _post_done_for = None
+    from common.llm_gate import make_budget, make_gate
+    _research_budget = make_budget("research", trade_store)
+    _llm_ok = make_gate("research", _research_budget)
+    logger.info("Daily token budget: %s (RESEARCH_DAILY_TOKEN_BUDGET)", f"{_research_budget.budget:,}")
     if _scheduled:
         logger.info("Schedule: prep 07:30 ET, session cycles 09:30-close, post run close+30 min; idle otherwise")
 
@@ -995,6 +999,17 @@ def main():
             _last_deep_research is None or
             (now - _last_deep_research).total_seconds() >= RESEARCH_INTERVAL
         )
+
+        if should_run_deep and not _llm_ok():
+            # CLI paused or budget used up: a deep cycle would only produce errors. Prep/post runs are not marked as done,
+            # so they happen when the model is available again; session cycles simply wait for the next interval.
+            if action in ("prep", "post"):
+                for _ in range(12):
+                    if not running:
+                        break
+                    time.sleep(5)
+                continue
+            should_run_deep = False
 
         if should_run_deep:
             # SLOW CYCLE: Full research (SEC, insider, Claude analysis, everything)
