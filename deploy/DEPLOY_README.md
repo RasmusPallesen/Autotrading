@@ -436,3 +436,11 @@ research run is retried, not skipped). Both agents also skip all work while the 
 agent on the host, so one usage-limit response pauses everybody for 30 minutes. That is logged once as `LLM CLI PAUSED until HH:MM:SS`, then once per 10 minutes
 per agent. Stops, targets and protective stops never use the model. The decision prompt warns above `LLM_PROMPT_WARN_TOKENS` (default 2500; a normal prompt is ~1000)
 and the research summary is capped at 600 characters.
+
+## Rationale check and decision context
+
+Every BUY now stores `ctx` (price, running VWAP, `vs_vwap`, RSI, volume ratio, bar age: the numbers the model was shown) in `executions.extra_json`.
+`validate_rationale_vs_snapshot` compares explicit claims in the model's rationale ("1.08% below VWAP", "RSI 37.6", "oversold") with that snapshot.
+`RATIONALE_CHECK` in `.env_trading`: `log` (default; warns `rationale_mismatch` and records it, never blocks), `block` (the BUY is not executed) or `off`.
+The daily evaluation uses the stored `ctx` (`vs_vwap_at_decision`) and flags `rationale_vs_context`; its `vs_day_vwap` is the entry against the whole day's VWAP at the
+close and is not what the model saw. Turn on `block` only when the evaluations show real mismatches.

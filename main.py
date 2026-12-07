@@ -57,6 +57,28 @@ SWEEP_INTERVAL = 900  # seconds — full symbol sweep (hot path is primary disco
 MIN_TRADE_NOTIONAL = 10.0   # the minimum trade RiskManager.check enforces
 
 
+def buy_extra(source: str, decision, **more) -> dict:
+    """extra_json for a BUY: what the model saw at the decision (compared by the evaluation) and any rationale mismatch."""
+    from agent.decision_engine import RATIONALE_CHECK
+    extra = {"source": source, **more}
+    ctx = getattr(decision, "snapshot", None)
+    if ctx:
+        extra["ctx"] = ctx
+    if getattr(decision, "rationale_mismatch", None):
+        extra["rationale_mismatch"] = decision.rationale_mismatch
+    return extra
+
+
+def rationale_blocks_buy(symbol: str, decision) -> bool:
+    """RATIONALE_CHECK=block: a BUY whose rationale contradicts the snapshot the model was shown is not executed."""
+    from agent.decision_engine import RATIONALE_CHECK
+    why = getattr(decision, "rationale_mismatch", None)
+    if why and RATIONALE_CHECK == "block":
+        logger.warning("[%s] BUY blocked: rationale_mismatch - %s", symbol, why)
+        return True
+    return False
+
+
 def sell_filled(result) -> bool:
     """True only when a SELL order was really placed.
 
@@ -1599,6 +1621,8 @@ def run_loop(
 
             if chase_blocked(decision.symbol, data_fetcher):
                 continue
+            if rationale_blocks_buy(decision.symbol, decision):
+                continue
 
             _ext = is_extended_hours()
             result = executor.buy(
@@ -1618,7 +1642,7 @@ def run_loop(
                     notional=notional,
                     stop_loss=stop_loss,
                     take_profit=take_profit,
-                    extra={"source": _src},
+                    extra=buy_extra(_src, decision),
                 )
                 if is_discovery:
                     logger.info(
@@ -1853,6 +1877,8 @@ def run_mini_loop(
         elif decision.action == "BUY" and symbol not in positions_map:
             if chase_blocked(symbol, data_fetcher):
                 continue
+            if rationale_blocks_buy(symbol, decision):
+                continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
             if isinstance(result, dict) and result.get("order_id"):
@@ -1863,7 +1889,7 @@ def run_mini_loop(
                     notional=verdict.adjusted_notional,
                     stop_loss=stop,
                     take_profit=target,
-                    extra={"source": "mini"},
+                    extra=buy_extra("mini", decision),
                 )
                 logger.info("[MINI] BUY %s executed: %s", symbol, result)
             else:
@@ -2040,6 +2066,8 @@ def _drain_hot_queue(
                 if decision.action == "BUY" and symbol not in positions_map:
                     if chase_blocked(symbol, data_fetcher):
                         continue
+                    if rationale_blocks_buy(symbol, decision):
+                        continue
                     stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
                     result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
                     if isinstance(result, dict) and result.get("order_id"):
@@ -2050,7 +2078,7 @@ def _drain_hot_queue(
                             notional=verdict.adjusted_notional,
                             stop_loss=stop,
                             take_profit=target,
-                            extra={"source": "hot_bar"},
+                            extra=buy_extra("hot_bar", decision),
                         )
                         logger.info("[HOT PATH] BUY %s executed: %s", symbol, result)
                     else:
@@ -2263,6 +2291,8 @@ def _drain_news_signals(
                     symbol, day_move * 100, NEWS_CHASE_LIMIT * 100,
                 )
                 continue
+            if rationale_blocks_buy(symbol, decision):
+                continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(
                 symbol, verdict.adjusted_notional, stop, target,
@@ -2273,7 +2303,7 @@ def _drain_news_signals(
                 store.log_execution(
                     order_id=result["order_id"], symbol=symbol, side="BUY",
                     notional=verdict.adjusted_notional, stop_loss=stop, take_profit=target,
-                    extra={"source": "news_hot", "catalyst": catalyst},
+                    extra=buy_extra("news_hot", decision, catalyst=catalyst),
                 )
                 logger.info("[NEWS HOT] BUY %s executed: %s", symbol, result)
 
