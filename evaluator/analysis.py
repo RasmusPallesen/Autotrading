@@ -42,6 +42,9 @@ and rule-based flags. Your job is to find what the agents should do differently,
 Rules
 - Write in Danish. Keep tickers, code identifiers and file names as they are.
 - Use ONLY numbers present in FACTS. Never invent prices, returns or counts. Quote the numbers you rely on.
+- `vs_day_vwap` is the entry price against the WHOLE day's VWAP, known only at the close. It is NOT what the model saw. The numbers the model
+  saw are in `ctx` (price, vwap, vs_vwap = running VWAP at the decision, rsi). Never call a rationale wrong or "hallucinated" by comparing it with
+  day-level values; only a `rationale_mismatch` (checked against `ctx`) or a clear contradiction with `ctx` is evidence of that.
 - One day is a tiny sample. Separate what is repeated (compare with PREVIOUS days when given) from a single observation, and say so.
   Label hypotheses as hypotheses. Do not propose a parameter change from one trade.
 - Prefer a few high-value, concrete changes over many small ones. A finding may be "no change needed".
@@ -65,7 +68,7 @@ def trim_facts(report: dict, previous: Optional[List[dict]] = None) -> dict:
     """The part of the report the model needs, small enough for one call."""
     trades = report.get("trades", [])[:MAX_REVIEWS]
     keep = ("side", "symbol", "order_id", "time_et", "price", "qty", "close", "return_to_close", "mfe", "mae", "range_position",
-            "vs_vwap", "status", "exit_price", "exit_time_et", "exit_kind", "realized", "hold_minutes", "kind", "entry_price",
+            "vs_day_vwap", "vs_vwap_at_decision", "ctx", "rationale_mismatch", "status", "exit_price", "exit_time_et", "exit_kind", "realized", "hold_minutes", "kind", "entry_price",
             "realized_usd", "vs_close", "high_after", "low_after", "source", "confidence", "urgency", "rationale", "stop", "target")
     compact = [{k: (round(v, 4) if isinstance(v, float) else v) for k, v in t.items() if k in keep and v is not None} for t in trades]
     return {

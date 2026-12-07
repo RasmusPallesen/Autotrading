@@ -5,6 +5,7 @@ Sends market snapshots to Claude and parses structured trade decisions.
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -162,6 +163,14 @@ SECTOR_MAP = {
     "AAPL": "GENERAL", "TSLA": "GENERAL", "COIN": "GENERAL", "MSTR": "GENERAL",
 }
 
+# What the model said versus what it was shown. RATIONALE_CHECK: "log" (default: warn and record, never block),
+# "block" (the BUY is not executed) or "off".
+RATIONALE_CHECK = os.getenv("RATIONALE_CHECK", "log").strip().lower()
+VWAP_BAND = 0.002                 # directional claims need at least 0.2% distance from VWAP
+VWAP_PCT_TOLERANCE = 0.005        # a quoted "1.08% below VWAP" must be within 0.5 points of the real figure
+RSI_TOLERANCE = 5.0
+OVERSOLD_RSI = 40.0
+
 RESEARCH_SUMMARY_CHARS = 600                                  # ~150 tokens: the research summary can be long
 PROMPT_WARN_TOKENS = int(__import__("os").getenv("LLM_PROMPT_WARN_TOKENS", "2500"))   # a normal user prompt is ~1,000 tokens
 
@@ -208,6 +217,64 @@ def _age_text(ts) -> str:
     if minutes < 48 * 60:
         return f"{minutes / 60:.1f} h"
     return f"{minutes / 1440:.1f} d"
+
+
+def snapshot_facts(snapshot) -> dict:
+    """The numbers the model was given, compact: stored with the order so a later evaluation compares like with like
+    (the evaluator's day-VWAP is computed at the close and is not what the model saw)."""
+    price = getattr(snapshot, "current_price", None)
+    vwap = getattr(snapshot, "vwap", None)
+    return {k: v for k, v in {
+        "price": round(price, 4) if price else None,
+        "vwap": round(vwap, 4) if vwap else None,
+        "vs_vwap": round(price / vwap - 1.0, 5) if price and vwap else None,
+        "rsi": round(getattr(snapshot, "rsi_14", None), 1) if getattr(snapshot, "rsi_14", None) is not None else None,
+        "volume_ratio": round(snapshot.volume_ratio, 2) if getattr(snapshot, "volume_ratio", None) else None,
+        "bar_age_min": round(snapshot.last_bar_age_min, 1) if getattr(snapshot, "last_bar_age_min", None) is not None else None,
+    }.items() if v is not None}
+
+
+_VWAP_PCT = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(below|under|above|over)\s+(?:the\s+|session\s+|today'?s\s+)*vwap", re.I)
+_VWAP_DIR = re.compile(r"(?<![\w%])(below|under|above|over)\s+(?:the\s+)?vwap\b", re.I)
+_VWAP_SKIP = re.compile(r"(reclaim|recover|cross|break|broke|from|after|was|were|had|tested|test|retest|dip(?:ped)?)\W*(?:\w+\W+){0,3}$", re.I)
+_RSI = re.compile(r"\bRSI(?:\s*\(\d+\))?\s*(?:of|at|is|was|=|:)?\s*(\d{1,3}(?:\.\d+)?)(?!\d)(?!\.\d)(?!\s*[-–]\s*\d)", re.I)
+_OVERSOLD = re.compile(r"(?<![\w-])oversold", re.I)
+_NEGATION = re.compile(r"(not|no|never|neither|nor|from|was|were|after|vs\.?|than)\W*(?:\w+\W+){0,2}$", re.I)
+
+
+def validate_rationale_vs_snapshot(rationale: str, snapshot: dict):
+    """
+    Compare numbers and directions the rationale states with the snapshot the model was shown.
+    snapshot: {"vs_vwap": price/vwap - 1, "rsi": float} (see snapshot_facts). Returns (ok, reason).
+    Deliberately narrow: only explicit statements are checked, vague wording and "reclaim/recover/after/from ..." phrasing are not,
+    and nothing is altered. Missing snapshot values are never a mismatch.
+    """
+    text = rationale or ""
+    problems = []
+    vs = snapshot.get("vs_vwap")
+    rsi = snapshot.get("rsi")
+
+    if vs is not None:
+        for m in _VWAP_PCT.finditer(text):
+            claimed = float(m.group(1)) / 100.0 * (-1.0 if m.group(2).lower() in ("below", "under") else 1.0)
+            if (claimed < 0) != (vs < 0) or abs(claimed - vs) > VWAP_PCT_TOLERANCE:
+                problems.append(f"rationale says {claimed*100:+.2f}% vs VWAP, snapshot has {vs*100:+.2f}%")
+        stripped = _VWAP_PCT.sub(" ", text)
+        for m in _VWAP_DIR.finditer(stripped):
+            if _VWAP_SKIP.search(stripped[max(0, m.start() - 30):m.start()]):
+                continue
+            below = m.group(1).lower() in ("below", "under")
+            if (below and not vs < -VWAP_BAND) or (not below and not vs > VWAP_BAND):
+                problems.append(f"rationale says {'below' if below else 'above'} VWAP, snapshot has {vs*100:+.2f}%")
+    if rsi is not None:
+        for m in _RSI.finditer(text):
+            claimed = float(m.group(1))
+            if claimed <= 100 and abs(claimed - rsi) > RSI_TOLERANCE:
+                problems.append(f"rationale says RSI {claimed:g}, snapshot has {rsi:.1f}")
+        for m in _OVERSOLD.finditer(text):
+            if not _NEGATION.search(text[max(0, m.start() - 25):m.start()]) and not rsi < OVERSOLD_RSI:
+                problems.append(f"rationale says oversold, snapshot RSI is {rsi:.1f}")
+    return (not problems), "; ".join(dict.fromkeys(problems))
 
 
 class AIDecisionEngine:
@@ -368,6 +435,14 @@ class AIDecisionEngine:
                         "[%s] Sector bias applied: %.2f -> %.2f",
                         snapshot.symbol, original, decision.confidence,
                     )
+
+            decision.snapshot = snapshot_facts(snapshot)
+            decision.rationale_mismatch = None
+            if RATIONALE_CHECK != "off" and decision.action == "BUY":
+                ok, why = validate_rationale_vs_snapshot(decision.rationale, decision.snapshot)
+                if not ok:
+                    decision.rationale_mismatch = why
+                    logger.warning("[%s] rationale_mismatch (%s): %s", snapshot.symbol, RATIONALE_CHECK, why)
 
             return decision
 

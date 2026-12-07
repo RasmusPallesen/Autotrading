@@ -84,9 +84,19 @@ def build_report(day: date, fills: List[dict], executions: Dict[str, dict], deci
         r = metrics.review_buy(f, minute.get(f["symbol"], []), daily.get(f["symbol"]), matches)
         ex = executions.get(f["order_id"], {})
         dec = _decision_for(decisions, f["symbol"], "BUY", f["ts"], approved=True)
-        r.update({"source": (ex.get("extra") or {}).get("source"), "stop": ex.get("stop"), "target": ex.get("target")})
+        extra = ex.get("extra") or {}
+        r.update({"source": extra.get("source"), "stop": ex.get("stop"), "target": ex.get("target")})
+        ctx = extra.get("ctx")                      # the numbers the model was shown, stored with the order
+        if ctx:
+            r["ctx"] = ctx
+            r["vs_vwap_at_decision"] = ctx.get("vs_vwap")
         if dec:
             r.update({"confidence": dec["confidence"], "urgency": dec["urgency"], "rationale": (dec["rationale"] or "")[:300]})
+            if ctx and dec["rationale"]:
+                from agent.decision_engine import validate_rationale_vs_snapshot
+                ok, why = validate_rationale_vs_snapshot(dec["rationale"], ctx)
+                if not ok:
+                    r["rationale_mismatch"] = why
         buys.append(r)
     sells = []
     for m in todays_matches:

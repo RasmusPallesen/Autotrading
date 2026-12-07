@@ -55,7 +55,7 @@ def test_buy_review_close_excursions_and_range_position():
     r = metrics.review_buy(f, bars, DAYBAR, [])
     assert r["return_to_close"] == pytest.approx(0.10)
     assert r["mfe"] == pytest.approx(0.20) and r["mae"] == pytest.approx(-0.10)      # the 08:30 bar is before the fill
-    assert r["range_position"] == pytest.approx(1 / 3) and r["vs_vwap"] == pytest.approx(10 / 10.5 - 1)
+    assert r["range_position"] == pytest.approx(1 / 3) and r["vs_day_vwap"] == pytest.approx(10 / 10.5 - 1)
     assert r["status"] == "open" and r["time_et"] == "10:00"
 
 
@@ -87,12 +87,13 @@ def test_summary_totals():
 # ── flags ────────────────────────────────────────────────────────────────────
 
 def test_flags_cover_the_patterns_seen_in_production():
-    buys = [{"symbol": "ARVN", "time_et": "13:07", "vs_vwap": 0.03, "return_to_close": -0.02, "mae": -0.06}]
+    buys = [{"symbol": "ARVN", "time_et": "13:07", "vs_vwap_at_decision": 0.03, "return_to_close": -0.02, "mae": -0.06,
+             "rationale_mismatch": "rationale says -1.08% vs VWAP, snapshot has +3.00%"}]
     sells = [{"symbol": "ARVN", "time_et": "12:54", "kind": "stop", "price": 7.7, "close": 8.2, "entry_price": 8.0,
               "vs_close": 0.065, "hold_minutes": 40, "realized": -0.04}]
     codes = {f["code"] for f in metrics.compute_flags(buys, sells, [{"symbol": "UMAC", "count": 20, "first": "09:55", "last": "16:07"}], {})}
     assert codes == {"approved_not_executed", "short_holds", "sold_before_rally", "stopped_then_recovered", "bought_extended",
-                     "rebuy_after_sale", "deep_adverse_move"}
+                     "rebuy_after_sale", "deep_adverse_move", "rationale_vs_context"}
 
 
 def test_no_flags_on_a_quiet_day():

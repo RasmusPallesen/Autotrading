@@ -93,7 +93,9 @@ def review_buy(fill: dict, bars: List[dict], day: Optional[dict], matches: List[
         "close": close, "return_to_close": pct(entry, close),
         "mfe": mfe, "mae": mae,
         "range_position": range_position(entry, day),
-        "vs_vwap": pct(day["vwap"], entry) if day and day.get("vwap") else None,
+        # entry vs the WHOLE day's VWAP, known only at the close. Not what the model saw: a stock that falls after the entry pulls
+        # the day's VWAP down, so a buy that was below the running VWAP can look "above VWAP" here. See vs_vwap_at_decision.
+        "vs_day_vwap": pct(day["vwap"], entry) if day and day.get("vwap") else None,
         "status": "open",
     }
     if exits:
@@ -184,11 +186,19 @@ def compute_flags(buys: List[dict], sells: List[dict], unexecuted: List[dict],
             f"{len(stopped_recovered)} stop-out(s) closed the day above the entry price.",
             [f"{s['symbol']}: stop {s['price']:.2f}, entry {s['entry_price']:.2f}, close {s['close']:.2f}" for s in stopped_recovered[:8]])
 
-    chasing = [b for b in buys if b["vs_vwap"] is not None and b["vs_vwap"] > 0.02 and b["return_to_close"] is not None and b["return_to_close"] < 0]
+    # only the VWAP the model actually saw counts here (recorded with the order); the day's final VWAP says nothing about the decision
+    chasing = [b for b in buys if b.get("vs_vwap_at_decision") is not None and b["vs_vwap_at_decision"] > 0.02
+               and b["return_to_close"] is not None and b["return_to_close"] < 0]
     if chasing:
         add("bought_extended", "medium", "trading",
-            f"{len(chasing)} buy(s) were more than 2% above the day's VWAP and closed below the entry.",
-            [f"{b['symbol']}: {b['vs_vwap']*100:+.1f}% vs VWAP, {b['return_to_close']*100:+.1f}% to close" for b in chasing[:8]])
+            f"{len(chasing)} buy(s) were more than 2% above the VWAP the model saw and closed below the entry.",
+            [f"{b['symbol']}: {b['vs_vwap_at_decision']*100:+.1f}% vs VWAP at the decision, {b['return_to_close']*100:+.1f}% to close" for b in chasing[:8]])
+
+    mismatched = [b for b in buys if b.get("rationale_mismatch")]
+    if mismatched:
+        add("rationale_vs_context", "medium", "trading",
+            f"{len(mismatched)} buy rationale(s) contradicted the numbers the model was shown at the decision.",
+            [f"{b['symbol']}: {b['rationale_mismatch']}" for b in mismatched[:8]])
 
     rebuys = defaultdict(list)
     for b in buys:
