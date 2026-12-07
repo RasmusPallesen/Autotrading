@@ -426,3 +426,13 @@ The subscription has a usage limit shared by all agents (and your own use). On 4
   attempted, so a restart, a broker-side stop/target fill or a manual sale also starts the cooldown.
 - `MIN_HOLD_BEFORE_MODEL_SELL` (default 1800 s, `0` = off): a SELL decided by the model within 30 minutes of the buy is ignored (sweep, mini loop, hot path,
   rotation). Not affected: stops and targets, news-triggered sells, and a holding that is already down 3 % or more.
+
+
+## Token budgets for all three agents (2.0 M tokens/day by default)
+
+`TRADING_DAILY_TOKEN_BUDGET` (default 1.2 M; tiers from the section above), `RESEARCH_DAILY_TOKEN_BUDGET` (0.5 M) and `NEWS_DAILY_TOKEN_BUDGET` (0.3 M),
+counted per agent from `api_usage` since midnight ET. Research and news stop at 100 %: no deep cycle / no article is analysed until midnight (a prep or post
+research run is retried, not skipped). Both agents also skip all work while the subscription CLI is paused; the breaker file in `~/.llm_cwd` is shared by every
+agent on the host, so one usage-limit response pauses everybody for 30 minutes. That is logged once as `LLM CLI PAUSED until HH:MM:SS`, then once per 10 minutes
+per agent. Stops, targets and protective stops never use the model. The decision prompt warns above `LLM_PROMPT_WARN_TOKENS` (default 2500; a normal prompt is ~1000)
+and the research summary is capped at 600 characters.

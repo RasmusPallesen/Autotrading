@@ -143,7 +143,9 @@ class _Breaker:
             f.write_text(json.dumps({"until": until, "reason": reason}))
         except Exception:
             pass
-        logger.warning("LLM: subscription CLI paused for %ds (%s) — using API meanwhile", seconds, reason)
+        resumes = time.strftime("%H:%M:%S", time.localtime(until))
+        logger.error("LLM CLI PAUSED until %s (%ds): %s - every agent on this host stops calling it; with `hybrid` the API is used meanwhile",
+                     resumes, seconds, reason)
 
     def reset(self) -> None:
         with self._lock:

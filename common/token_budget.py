@@ -35,7 +35,7 @@ class TokenBudget:
     def __init__(self, used_tokens: Callable[[datetime], Optional[int]], budget: Optional[int] = None,
                  soft: float = 0.70, hard: float = 1.20, ttl: float = 60.0, clock=time.time):
         self._used_tokens, self._clock, self._ttl = used_tokens, clock, ttl
-        self.budget = int(budget if budget is not None else int(os.getenv("TRADING_DAILY_TOKEN_BUDGET", "2500000")))
+        self.budget = int(budget if budget is not None else int(os.getenv("TRADING_DAILY_TOKEN_BUDGET", "1200000")))
         self.soft, self.hard = soft, hard
         self._cache = (0.0, 0, None)       # (when, used, day)
         self._last_mode = "normal"
