@@ -453,3 +453,11 @@ older than the 10 h cache age it is labelled "[Cached analysis, N h old - model 
 gets no report, so its active signal is left alone. The same applies when a single analysis fails: before, a failure produced a NEUTRAL 0 % report that
 overwrote the existing signal. A prep/post run during a CLI pause is retried a minute later instead. The evaluation counts these events under `notable`
 (`cache-only`, `cached verdict`, `budget used up`, `LLM CLI PAUSED`).
+
+## Sale confirmation when research is bullish
+
+"Mini-exit" has no price threshold: it is the model answering SELL in the mini loop (every 3 min per held position), the hot path or the
+sweep. When the symbol's active research signal is BULLISH with conviction >= `SELL_CONFIRM_CONVICTION` (default 0.60), the first SELL is
+held back (`mini-exit delayed: active bullish conviction 0.65, awaiting a confirming SELL`) and executed only when the model answers SELL again
+within 20 minutes; any HOLD/BUY in between cancels it. Not delayed: stops and targets (separate monitor and broker orders), news-triggered sales,
+holdings already down 3 % or more, symbols without a bullish thesis. `SELL_CONFIRM_CONVICTION=0` switches it off.

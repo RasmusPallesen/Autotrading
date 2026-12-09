@@ -365,6 +365,50 @@ MIN_HOLD_BEFORE_MODEL_SELL = int(_os.getenv("MIN_HOLD_BEFORE_MODEL_SELL", "1800"
 MIN_HOLD_LOSS_BYPASS = -0.03
 
 
+# A model SELL of a position the research agent is still clearly bullish on must be confirmed by the model's NEXT
+# evaluation (mini loop every 3 min, hot path every 2 min) before it is executed. "Mini-exit" has no price threshold:
+# it is the model answering SELL, so the confirmation is a second SELL, not a second bar. Stops, targets, news-triggered
+# sales and holdings already down 3 % or more are never delayed. SELL_CONFIRM_CONVICTION=0 switches it off.
+SELL_CONFIRM_CONVICTION = float(_os.getenv("SELL_CONFIRM_CONVICTION", "0.60"))
+SELL_CONFIRM_WINDOW = 1200            # a confirming SELL must come within 20 minutes
+_sell_confirm: dict = {}              # symbol -> time of the first, delayed SELL
+
+
+def note_decision(symbol: str, action: str) -> None:
+    """Any non-SELL answer for a symbol cancels a pending sale confirmation."""
+    if action != "SELL":
+        _sell_confirm.pop(symbol, None)
+
+
+def sell_needs_confirmation(symbol: str, position: dict, research_signal: Optional[dict], source: str) -> bool:
+    """True = delay this sale (first SELL against an active bullish research thesis); False = sell now."""
+    if SELL_CONFIRM_CONVICTION <= 0 or source == "news_hot":
+        return False
+    sig = research_signal or {}
+    try:
+        conviction = float(sig.get("conviction") or 0)
+    except (TypeError, ValueError):
+        conviction = 0.0
+    if str(sig.get("sentiment", "")).upper() != "BULLISH" or conviction < SELL_CONFIRM_CONVICTION:
+        _sell_confirm.pop(symbol, None)
+        return False
+    try:
+        if float((position or {}).get("unrealized_plpc") or 0) <= MIN_HOLD_LOSS_BYPASS:
+            _sell_confirm.pop(symbol, None)
+            return False                              # a real loss is cut at once
+    except (TypeError, ValueError):
+        pass
+    now = time.time()
+    first = _sell_confirm.get(symbol)
+    if first is not None and now - first <= SELL_CONFIRM_WINDOW:
+        _sell_confirm.pop(symbol, None)
+        logger.info("[%s] sale confirmed by a second SELL %.0f s later (bullish conviction %.2f)", symbol, now - first, conviction)
+        return False
+    _sell_confirm[symbol] = now
+    logger.info("[%s] mini-exit delayed: active bullish conviction %.2f, awaiting a confirming SELL (%s)", symbol, conviction, source)
+    return True
+
+
 def model_sell_too_early(symbol: str, position: dict, store, source: str = "model") -> bool:
     if MIN_HOLD_BEFORE_MODEL_SELL <= 0 or source == "news_hot":
         return False
@@ -1368,6 +1412,8 @@ def run_loop(
         massive_indicators=massive_indicators,
         earnings_events=earnings_events,
     )
+    for _d in decisions:
+        note_decision(_d.symbol, _d.action)
 
     # 8. Rank all decisions by conviction before acting
     # SELLs always go first (free up cash), then BUYs ranked by conviction
@@ -1664,6 +1710,8 @@ def run_loop(
                     continue
                 if model_sell_too_early(decision.symbol, existing, store, "sweep"):
                     continue
+                if sell_needs_confirmation(decision.symbol, existing, research_signals.get(decision.symbol), "sweep"):
+                    continue
                 # PDT guard: don't sell a position opened today
                 if store and store.bought_today(decision.symbol):
                     logger.info(
@@ -1827,6 +1875,7 @@ def run_mini_loop(
             earnings_event=earnings_event,
         )
         _last_evaluated[symbol] = time.time()
+        note_decision(symbol, decision.action if decision else "HOLD")
         if not decision or decision.action == "HOLD":
             logger.debug(
                 "[MINI] %s → HOLD (conf=%.0f%%)",
@@ -1860,6 +1909,8 @@ def run_mini_loop(
                 logger.info("[%s] [MINI] SELL skipped — locked by user", symbol)
                 continue
             if model_sell_too_early(symbol, positions_map[symbol], store, "mini"):
+                continue
+            if sell_needs_confirmation(symbol, positions_map[symbol], research_signal, "mini"):
                 continue
             result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
             if sell_filled(result):
@@ -2023,6 +2074,7 @@ def _drain_hot_queue(
                 earnings_event=earnings_events.get(symbol),
             )
             _last_evaluated[symbol] = time.time()
+            note_decision(symbol, decision.action if decision else "HOLD")
 
             if not decision or decision.action == "HOLD":
                 logger.debug("[HOT PATH] %s → HOLD (%.0f%% conf)", symbol, (decision.confidence if decision else 0) * 100)
@@ -2089,6 +2141,8 @@ def _drain_hot_queue(
                     elif not is_market_open():
                         logger.info("[%s] [HOT PATH] SELL skipped — held-position sells only during market hours", symbol)
                     elif model_sell_too_early(symbol, positions_map[symbol], store, "hot_bar"):
+                        pass
+                    elif sell_needs_confirmation(symbol, positions_map[symbol], research_signal, "hot_bar"):
                         pass
                     else:
                         result = executor.sell(symbol, close_all=True, extended_hours=_ext, limit_price=price if _ext else None, replace_pending=True)
