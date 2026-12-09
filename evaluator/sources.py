@@ -226,7 +226,8 @@ _LEVEL = re.compile(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+")
 _NUM = re.compile(r"\$?-?\d[\d,.:]*%?")
 _SYM = re.compile(r"\[[A-Z]{1,5}\]")
 _HEX = re.compile(r"\b[0-9a-f]{8,}(?:-[0-9a-f]{4,})*\b")
-INTERESTING = ("qty=0", "chase guard", "cooldown", "blocked", "skipped", "T+2", "PDT", "OVERNIGHT RISK", "PROTECTIVE", "kill switch")
+INTERESTING = ("qty=0", "chase guard", "cooldown", "blocked", "skipped", "T+2", "PDT", "OVERNIGHT RISK", "PROTECTIVE", "kill switch",
+               "budget used up", "LLM budget:", "cache-only", "cached verdict", "LLM CLI PAUSED", "rationale_mismatch")
 
 
 def normalise(line: str) -> Optional[tuple]:

@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 # (news, filings, insider buys) have arrived since; it used to be re-analysed for every symbol at
 # every 4-hour bucket boundary whether or not anything had changed.
 ANALYSIS_CACHE_TTL_HOURS = int(os.getenv("ANALYSIS_CACHE_TTL_HOURS", "10"))
+# When the model is unavailable (budget used up, CLI paused, call failed) a cached verdict up to this old is reused instead.
+CACHE_FALLBACK_MAX_AGE_HOURS = int(os.getenv("CACHE_FALLBACK_MAX_AGE_HOURS", "24"))
 
 
 # ── Simple disk cache ──────────────────────────────────────────────────────────
@@ -257,7 +259,37 @@ class ResearchAnalyst:
                 return i
         return None
 
-    def analyse(self, symbol: str, items, force_fresh: bool = False) -> ResearchReport:
+    @staticmethod
+    def _entry_age_hours(entry: dict) -> Optional[float]:
+        try:
+            t = datetime.fromisoformat(entry.get("cached_at", ""))
+        except Exception:
+            return None
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - t).total_seconds() / 3600
+
+    def _cached_fallback(self, symbol: str, entry: Optional[dict], why: str) -> Optional["ResearchReport"]:
+        """The last cached verdict (up to CACHE_FALLBACK_MAX_AGE_HOURS old) when the model cannot be used, else None.
+        None means "no report": the caller keeps whatever signal is active. Before, a failed call returned a NEUTRAL 0 %
+        placeholder that was written as the symbol's signal and so ERASED the existing thesis."""
+        age = self._entry_age_hours(entry) if entry else None
+        if age is None or age > CACHE_FALLBACK_MAX_AGE_HOURS:
+            logger.info("[%s] no analysis (%s) and no cached verdict - existing signal left as it is", symbol, why)
+            return None
+        summary = entry.get("summary", "")
+        if age > ANALYSIS_CACHE_TTL_HOURS:
+            summary = f"[Cached analysis, {age:.0f} h old - model unavailable] {summary}"
+        logger.info("[%s] using cached verdict from %.1f h ago (%s)", symbol, age, why)
+        return ResearchReport(
+            symbol=symbol, overall_sentiment=entry.get("overall_sentiment", "NEUTRAL"),
+            conviction=float(entry.get("conviction", 0.0)), summary=summary,
+            key_points=entry.get("key_points", []), risk_factors=entry.get("risk_factors", []),
+            recommended_action=entry.get("recommended_action", "HOLD"), sources_used=entry.get("sources_used", 0),
+            confidence_explanation=entry.get("confidence_explanation", ""), from_cache=True,
+        )
+
+    def analyse(self, symbol: str, items, force_fresh: bool = False, llm_allowed: bool = True) -> Optional[ResearchReport]:
         global _CACHE, _CACHE_LOADED
 
         if not items:
@@ -265,6 +297,8 @@ class ResearchAnalyst:
 
         key = _make_key(symbol, items)
         entry = _CACHE.get(key)
+        if not llm_allowed:
+            return self._cached_fallback(symbol, entry, "model unavailable: budget used up or CLI paused")
         invalidated = f"__invalidated__{symbol}" in _CACHE
         if entry and not force_fresh and not invalidated and _is_cache_entry_fresh(entry):
             # Reuse the verdict only if nothing material has arrived since it was made.
@@ -348,9 +382,9 @@ class ResearchAnalyst:
 
         except Exception as e:
             logger.error("Research analysis error for %s: %s", symbol, e)
-            return self._empty(symbol, str(e))
+            return self._cached_fallback(symbol, entry, f"analysis failed: {type(e).__name__}")
 
-    def analyse_all(self, items, symbols: List[str], force_invalidate: set = None) -> List[ResearchReport]:
+    def analyse_all(self, items, symbols: List[str], force_invalidate: set = None, llm_allowed: bool = True) -> List[ResearchReport]:
         global _CACHE, _CACHE_LOADED
 
         if not _CACHE_LOADED:
@@ -391,7 +425,9 @@ class ResearchAnalyst:
         for symbol, symbol_items in by_symbol.items():
             if symbol_items:
                 logger.info("Analysing %d items for %s", len(symbol_items), symbol)
-                reports.append(self.analyse(symbol, symbol_items, force_fresh=symbol in (force_invalidate or set())))
+                report = self.analyse(symbol, symbol_items, force_fresh=symbol in (force_invalidate or set()), llm_allowed=llm_allowed)
+                if report is not None:                 # None: no analysis and no cache - keep the active signal untouched
+                    reports.append(report)
 
         return reports
 

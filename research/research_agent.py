@@ -192,7 +192,7 @@ def _get_symbol_detail(scanner, symbol: str) -> dict:
 
 # ── Main research cycle ────────────────────────────────────────────────────────
 
-def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monitor=None, iv_monitor=None, breakout_screener=None, alpaca_config=None, institutional_monitor=None, universe_scanner=None, intraday_monitor=None, momentum_monitor=None, ipo_monitor=None, universe_candidates=None, research_signals_map=None, hot_news_symbols=None, congress_monitor=None):
+def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monitor=None, iv_monitor=None, breakout_screener=None, alpaca_config=None, institutional_monitor=None, universe_scanner=None, intraday_monitor=None, momentum_monitor=None, ipo_monitor=None, universe_candidates=None, research_signals_map=None, hot_news_symbols=None, congress_monitor=None, llm_allowed=True):
     logger.info("=== Research cycle starting ===")
 
     base_symbols = config.watchlist.all_symbols
@@ -697,7 +697,9 @@ def run_research_cycle(analyst, store, scanner, earnings_cal=None, insider_monit
 
     # Analyse with Claude — pass force_invalidate so strong beat/miss symbols
     # bypass the analysis cache and get a fresh Claude call this cycle.
-    reports = analyst.analyse_all(all_items, all_symbols, force_invalidate=force_invalidate_symbols)
+    if not llm_allowed:
+        logger.warning("Research cycle in cache-only mode: no new analyses, last cached verdicts are reused (no tokens)")
+    reports = analyst.analyse_all(all_items, all_symbols, force_invalidate=force_invalidate_symbols, llm_allowed=llm_allowed)
     high_conviction = [r for r in reports if r.conviction >= CONVICTION_THRESHOLD]
 
     logger.info(
@@ -878,9 +880,9 @@ def main():
     _calendar = MarketCalendar() if _scheduled else None
     _prep_done_for = None
     _post_done_for = None
-    from common.llm_gate import make_budget, make_gate
+    from common.llm_gate import make_budget, make_status
     _research_budget = make_budget("research", trade_store)
-    _llm_ok = make_gate("research", _research_budget)
+    _llm_status = make_status("research", _research_budget)
     logger.info("Daily token budget: %s (RESEARCH_DAILY_TOKEN_BUDGET)", f"{_research_budget.budget:,}")
     if _scheduled:
         logger.info("Schedule: prep 07:30 ET, session cycles 09:30-close, post run close+30 min; idle otherwise")
@@ -1000,16 +1002,19 @@ def main():
             (now - _last_deep_research).total_seconds() >= RESEARCH_INTERVAL
         )
 
-        if should_run_deep and not _llm_ok():
-            # CLI paused or budget used up: a deep cycle would only produce errors. Prep/post runs are not marked as done,
-            # so they happen when the model is available again; session cycles simply wait for the next interval.
-            if action in ("prep", "post"):
+        _llm_allowed = True
+        if should_run_deep:
+            _state = _llm_status()
+            if _state == "paused" and action in ("prep", "post"):
+                # a CLI pause lasts minutes: retry the prep/post run shortly instead of doing it without the model
                 for _ in range(12):
                     if not running:
                         break
                     time.sleep(5)
                 continue
-            should_run_deep = False
+            # budget used up (until midnight ET) or paused during the session: run the cycle in cache-only mode. Scanners,
+            # filings and technical signals still run; analyses reuse the last cached verdict; nothing is spent.
+            _llm_allowed = _state == "ok"
 
         if should_run_deep:
             # SLOW CYCLE: Full research (SEC, insider, Claude analysis, everything)
@@ -1029,6 +1034,7 @@ def main():
                     universe_candidates=_universe_candidates,
                     research_signals_map=_research_signals_map,
                     hot_news_symbols=_hot_news_symbols,
+                    llm_allowed=_llm_allowed,
                 )
                 _hot_news_symbols = []  # Consumed — reset until next news scan
                 _last_deep_research = datetime.now(timezone.utc)
