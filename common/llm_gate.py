@@ -40,8 +40,14 @@ def cli_paused(agent: str) -> Optional[str]:
     return cli_pause_reason()
 
 
+def make_status(agent: str, budget: Optional[TokenBudget] = None, clock: Callable[[], float] = time.time) -> Callable[[], str]:
+    """status() -> "ok" | "paused" | "budget". Logs why not ok, at most every LOG_EVERY seconds."""
+    gate = make_gate(agent, budget, clock)
+    return gate.status
+
+
 def make_gate(agent: str, budget: Optional[TokenBudget] = None, clock: Callable[[], float] = time.time) -> Callable[[], bool]:
-    """gate() -> True when a call may be made. Logs why not, at most every LOG_EVERY seconds."""
+    """gate() -> True when a call may be made. Logs why not, at most every LOG_EVERY seconds. gate.status() gives the reason."""
     last = {"t": -LOG_EVERY}
 
     def say(msg: str) -> None:
@@ -49,13 +55,18 @@ def make_gate(agent: str, budget: Optional[TokenBudget] = None, clock: Callable[
             last["t"] = clock()
             logger.warning("[%s] %s", agent, msg)
 
-    def gate() -> bool:
+    def status() -> str:
         reason = cli_paused(agent)
         if reason:
             say(f"LLM paused ({reason}) - skipping analyses until it resumes")
-            return False
+            return "paused"
         if budget is not None and not budget.allows(False, agent):
-            say(f"daily LLM budget used up ({budget.used():,} of {budget.budget:,} tokens) - skipping analyses until midnight ET")
-            return False
-        return True
+            say(f"daily LLM budget used up ({budget.used():,} of {budget.budget:,} tokens) - cache-only until midnight ET")
+            return "budget"
+        return "ok"
+
+    def gate() -> bool:
+        return status() == "ok"
+
+    gate.status = status
     return gate

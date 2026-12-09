@@ -444,3 +444,12 @@ Every BUY now stores `ctx` (price, running VWAP, `vs_vwap`, RSI, volume ratio, b
 `RATIONALE_CHECK` in `.env_trading`: `log` (default; warns `rationale_mismatch` and records it, never blocks), `block` (the BUY is not executed) or `off`.
 The daily evaluation uses the stored `ctx` (`vs_vwap_at_decision`) and flags `rationale_vs_context`; its `vs_day_vwap` is the entry against the whole day's VWAP at the
 close and is not what the model saw. Turn on `block` only when the evaluations show real mismatches.
+
+## Research without the model: cache-only cycles
+
+When the research budget is used up (until midnight ET) or the CLI is paused during the session, the deep cycle still runs (scanners, filings,
+technical and momentum signals) but in **cache-only** mode: each symbol gets its last cached verdict (up to `CACHE_FALLBACK_MAX_AGE_HOURS`, default 24;
+older than the 10 h cache age it is labelled "[Cached analysis, N h old - model unavailable]") and no tokens are spent. A symbol without a cached verdict
+gets no report, so its active signal is left alone. The same applies when a single analysis fails: before, a failure produced a NEUTRAL 0 % report that
+overwrote the existing signal. A prep/post run during a CLI pause is retried a minute later instead. The evaluation counts these events under `notable`
+(`cache-only`, `cached verdict`, `budget used up`, `LLM CLI PAUSED`).
