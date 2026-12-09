@@ -13,7 +13,7 @@
 <header class="mast">
   <div class="wrap mast-in">
     <a class="mark" href="../" aria-label="Til forsiden"><span class="mark-t">TRADER</span><span class="mark-s">Daglig evaluering</span></a>
-    <nav aria-label="Navigation"><a href="../">Forside</a><a href="#" id="latest">Seneste</a></nav>
+    <nav aria-label="Navigation"><a href="../">Forside</a></nav>
   </div>
 </header>
 
@@ -22,6 +22,11 @@
     <h2 class="days-h">Rapporter</h2>
     <ol id="days"></ol>
   </aside>
+  <div class="daybar">
+    <button class="nav-btn" id="prev" aria-label="Forrige dag">‹</button>
+    <select id="daySel" aria-label="Vælg dag"></select>
+    <button class="nav-btn" id="next" aria-label="Næste dag">›</button>
+  </div>
   <article id="report" class="report" aria-live="polite"><p class="muted">Henter rapporter …</p></article>
 </main>
 <footer class="foot"><div class="wrap"><span>Intern rapport — indeholder handler og kurser</span><span id="stamp"></span></div></footer>

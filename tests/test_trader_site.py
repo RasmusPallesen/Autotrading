@@ -222,3 +222,13 @@ def test_disable(tmp_path):
 def test_bad_domain_rejected(tmp_path):
     env, _ = setup(tmp_path)
     assert run(env, "--domain", "a;b", "--public").returncode != 0
+
+
+def test_evaluation_page_renders_text_only_and_has_the_new_sections():
+    root = Path(__file__).resolve().parent.parent / "trader_site" / "static" / "evalueringer"
+    js, html = (root / "app.js").read_text(), (root / "index.html").read_text()
+    assert "innerHTML" not in js and "insertAdjacentHTML" not in js and "<script>" not in html
+    for key in ('"overblik"', '"handler"', '"forslag"', '"uden"', '"system"'):
+        assert key in js                                   # the five tabs
+    assert "function positions(" in js                     # one row per position, not per order
+    assert 'id="daySel"' in html                           # phone day picker
