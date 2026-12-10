@@ -499,6 +499,17 @@ _last_evaluated: dict = {}  # symbol → float (time.time())
 _last_news_drain: float = 0.0  # epoch seconds of last news-signal drain
 
 
+_tradable = None   # common.us_symbols.TradableSymbols, created in main()
+
+
+def us_symbol_ok(symbol: str) -> bool:
+    """A symbol we can fetch, stream and trade: syntax always, and Alpaca's tradable-asset list once loaded."""
+    from common.us_symbols import plausible
+    if _tradable is None:
+        return plausible(symbol)
+    return _tradable.contains(symbol)
+
+
 def _sync_dynamic_stream(bar_stream, research_store, core_symbols: set) -> None:
     """
     Fast-track scanner discoveries to the stream within 60s of being found.
@@ -516,6 +527,7 @@ def _sync_dynamic_stream(bar_stream, research_store, core_symbols: set) -> None:
         s["symbol"] for s in active
         if s["symbol"] not in core_symbols
         and float(s.get("conviction", 0)) >= 0.45
+        and us_symbol_ok(s["symbol"])       # a foreign or invalid ticker makes the stream answer "invalid syntax (400)"
     }
     to_add = new_symbols - _dynamic_stream_symbols
     if to_add:
@@ -1063,6 +1075,13 @@ def get_dynamic_symbols(
         logger.warning("Could not load research signals: %s", e)
         # Fall back to full universe if DB unavailable
         return full_universe, [], {}
+    # discoveries must be tradable US listings (no bar requests or LLM calls for OCDO, SAF, AMV0, ...)
+    _held = set(positions_map.keys()) if positions_map else set()
+    _dropped = [s for s in research_signals if s not in full_universe and s not in _held and not us_symbol_ok(s)]
+    for s in _dropped:
+        research_signals.pop(s, None)
+    if _dropped:
+        logger.info("Ignored %d research signal(s) for symbols that are not tradable US listings: %s", len(_dropped), sorted(_dropped)[:10])
 
     # Held positions are always evaluated regardless of signal strength
     held_symbols = set(positions_map.keys()) if positions_map else set()
@@ -2540,6 +2559,9 @@ def main():
         lambda sym: (data_fetcher.get_daily_context(sym), data_fetcher.get_daily_context("SPY"))
     )
     seed_recent_sells(store, executor)
+    global _tradable
+    from common.us_symbols import TradableSymbols
+    _tradable = TradableSymbols(executor.client)
     global _fractional_checker, _budget
     from common.token_budget import TokenBudget, trade_store_counter
     _budget = TokenBudget(trade_store_counter(store, "trading"))
