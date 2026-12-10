@@ -99,7 +99,11 @@ class AlpacaBarStream:
         if held_symbols is not None:
             self._held = held_symbols
 
-        want = set(symbols)
+        from common.us_symbols import plausible
+        bad = {s for s in symbols if not plausible(s)}
+        if bad:
+            logger.warning("[STREAM] Not subscribing invalid symbol(s) %s (the stream rejects the whole request: invalid syntax)", sorted(bad)[:10])
+        want = set(symbols) - bad
         with self._lock:
             to_add  = want - self._subscribed
             to_drop = self._subscribed - want

@@ -33,6 +33,7 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from data.news_scanner import _score_text
+from common.us_symbols import TradableSymbols, clean_news_symbols
 from llm import LLMClient
 from storage.research_store import ResearchStore
 from storage.trade_store import TradeStore
@@ -312,6 +313,7 @@ def _make_news_handler(
     data_fetcher=None,
     window_open=None,
     llm_ok=None,
+    tradable=None,
 ):
     """Return the async callback that fires for each incoming news article.
 
@@ -337,8 +339,9 @@ def _make_news_handler(
             headline    = str(getattr(article, "headline", "") or "")
             summary     = str(getattr(article, "summary",  "") or "")
             source      = str(getattr(article, "source",   "") or "")
-            # Strip exchange prefixes (e.g. "TSX:TFPM" → "TFPM") — Alpaca only accepts plain tickers
-            symbols     = [s.split(":")[-1] for s in (getattr(article, "symbols", []) or [])]
+            # Only tradable US listings: foreign tags ("LSE:OCDO", "XETRA:AMV0") used to be stripped to bare tickers,
+            # which created signals for symbols that do not exist here or belong to a different US company.
+            symbols     = clean_news_symbols(getattr(article, "symbols", []) or [], tradable)
             url         = str(getattr(article, "url",       "") or "")
             created_at  = getattr(article, "created_at", None)
             pub_str     = created_at.isoformat() if created_at else datetime.now(timezone.utc).isoformat()
@@ -511,6 +514,7 @@ def main() -> None:
         data_fetcher=data_fetcher,
         window_open=window_open,
         llm_ok=make_gate("news_agent", _news_budget),
+        tradable=TradableSymbols(),
     )
 
     reconnect_delay = 10
