@@ -108,4 +108,10 @@ coinbase = CoinbaseConfig()
 anthropic = AnthropicConfig()
 risk     = RiskConfig()
 watchlist = WatchlistConfig()
+
+# BUY is refused when the volume behind the price is (nearly) absent. Measured on the last 5 one-minute bars against the
+# 20-bar average when available (one IEX minute alone is mostly noise), else on the last bar. News-triggered buys may
+# come before volume arrives, hence the lower floor. Set to 0 to switch off.
+MIN_VOLUME_RATIO_BUY = float(os.getenv("MIN_VOLUME_RATIO_BUY", "0.10"))
+MIN_VOLUME_RATIO_NEWS_HOT = float(os.getenv("MIN_VOLUME_RATIO_NEWS_HOT", "0.05"))
 agent    = AgentConfig()

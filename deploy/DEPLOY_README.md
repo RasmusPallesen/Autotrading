@@ -461,3 +461,14 @@ sweep. When the symbol's active research signal is BULLISH with conviction >= `S
 held back (`mini-exit delayed: active bullish conviction 0.65, awaiting a confirming SELL`) and executed only when the model answers SELL again
 within 20 minutes; any HOLD/BUY in between cancels it. Not delayed: stops and targets (separate monitor and broker orders), news-triggered sales,
 holdings already down 3 % or more, symbols without a bullish thesis. `SELL_CONFIRM_CONVICTION=0` switches it off.
+
+## Buy guard: volume and hedged rationales
+
+Every approved BUY (sweep, mini loop, hot path, news) is refused when
+- the volume behind the price is nearly absent: `volume_ratio_5` (mean of the last 5 one-minute bars / 20-bar average) below
+  `MIN_VOLUME_RATIO_BUY` (0.10) or, for news-triggered buys, `MIN_VOLUME_RATIO_NEWS_HOT` (0.05); the single-bar `volume_ratio` is used
+  only when the 5-bar figure is missing (one IEX minute alone is mostly noise); missing data never blocks;
+- the model's own rationale advises waiting ("wait for confirmation", "better to wait", "hold off", "before entering", ...).
+  `BLOCK_HEDGED_BUYS=0` switches that part off.
+Both are logged as WARNING with the value (`BUY blocked: volume_ratio_5 0.040 < 0.10 (hot_bar)`). The 5-bar figure is also shown to the model
+and stored in the order context (`ctx.volume_ratio_5`).

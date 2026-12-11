@@ -47,6 +47,8 @@ class SignalSnapshot:
     # Derived signals
     signals: Dict[str, str] = field(default_factory=dict)
 
+    volume_ratio_5: Optional[float] = None     # mean volume of the last 5 bars / 20-bar average (less noisy than one bar)
+
     # Context the model needs to judge how far to trust the numbers above
     vwap: Optional[float] = None               # volume-weighted price of today's bars
     bars_used: Optional[int] = None
@@ -71,7 +73,8 @@ class SignalSnapshot:
             if all(v is not None for v in [self.bb_pct, self.bb_upper, self.bb_lower])
             else "BB: N/A",
             f"ATR(14): {self.atr_14:.4f}" if self.atr_14 else "ATR: N/A",
-            f"Volume ratio: {self.volume_ratio:.2f}x" if self.volume_ratio else "Volume: N/A",
+            (f"Volume ratio: {self.volume_ratio:.2f}x (last bar)" + (f", {self.volume_ratio_5:.2f}x (last 5 bars)" if self.volume_ratio_5 is not None else ""))
+            if self.volume_ratio else "Volume: N/A",
         ]
         if self.vwap:
             dev = (self.current_price - self.vwap) / self.vwap * 100
@@ -212,6 +215,7 @@ def compute_signals(symbol: str, df: pd.DataFrame) -> Optional[SignalSnapshot]:
     vol_latest = _safe(volume)
     vol_sma_val = _safe(vol_sma)
     vol_ratio = (vol_latest / vol_sma_val) if (vol_latest and vol_sma_val and vol_sma_val > 0) else None
+    vol_ratio_5 = (float(volume.tail(5).mean()) / vol_sma_val) if (vol_sma_val and vol_sma_val > 0 and len(volume) >= 5) else None
 
     # Derived signals
     signals: Dict[str, str] = {}
@@ -263,6 +267,7 @@ def compute_signals(symbol: str, df: pd.DataFrame) -> Optional[SignalSnapshot]:
         volume_latest=vol_latest,
         volume_sma_20=vol_sma_val,
         volume_ratio=vol_ratio,
+        volume_ratio_5=vol_ratio_5,
         signals=signals,
         vwap=vwap_val,
         bars_used=len(df),
