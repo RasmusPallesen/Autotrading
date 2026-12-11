@@ -229,7 +229,8 @@ def snapshot_facts(snapshot) -> dict:
         "vwap": round(vwap, 4) if vwap else None,
         "vs_vwap": round(price / vwap - 1.0, 5) if price and vwap else None,
         "rsi": round(getattr(snapshot, "rsi_14", None), 1) if getattr(snapshot, "rsi_14", None) is not None else None,
-        "volume_ratio": round(snapshot.volume_ratio, 2) if getattr(snapshot, "volume_ratio", None) else None,
+        "volume_ratio": round(snapshot.volume_ratio, 3) if getattr(snapshot, "volume_ratio", None) else None,
+        "volume_ratio_5": round(snapshot.volume_ratio_5, 3) if getattr(snapshot, "volume_ratio_5", None) is not None else None,
         "bar_age_min": round(snapshot.last_bar_age_min, 1) if getattr(snapshot, "last_bar_age_min", None) is not None else None,
     }.items() if v is not None}
 

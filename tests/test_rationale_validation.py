@@ -74,7 +74,7 @@ def decision(rationale):
 def test_snapshot_facts_are_compact_and_computed_from_the_snapshot():
     snap = SimpleNamespace(current_price=101.0, vwap=100.0, rsi_14=55.123, volume_ratio=1.456, last_bar_age_min=0.8)
     f = de.snapshot_facts(snap)
-    assert f == {"price": 101.0, "vwap": 100.0, "vs_vwap": 0.01, "rsi": 55.1, "volume_ratio": 1.46, "bar_age_min": 0.8}
+    assert f == {"price": 101.0, "vwap": 100.0, "vs_vwap": 0.01, "rsi": 55.1, "volume_ratio": 1.456, "bar_age_min": 0.8}
     assert de.snapshot_facts(SimpleNamespace(current_price=10.0, vwap=None, rsi_14=None)) == {"price": 10.0}
 
 
