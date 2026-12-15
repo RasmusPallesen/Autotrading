@@ -9,6 +9,8 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from data import dead_symbols
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +74,9 @@ class AlpacaDataFetcher:
         result: Dict[str, pd.DataFrame] = {}
 
         for symbol in symbols:
+            if dead_symbols.tracker.is_skipped(symbol):
+                logger.debug("Skipping %s: deactivated for today (no data)", symbol)
+                continue
             try:
                 request = self._StockBarsRequest(
                     symbol_or_symbols=symbol,
@@ -89,11 +94,12 @@ class AlpacaDataFetcher:
                 bars = self.data_client.get_stock_bars(request)
                 data = bars.data if hasattr(bars, "data") else bars
 
-                if not data:
-                    logger.warning("No data returned for %s", symbol)
-                    continue
+                bar_list = data.get(symbol) if isinstance(data, dict) and data else data
 
-                bar_list = data.get(symbol) if isinstance(data, dict) else data
+                if not data or not bar_list:
+                    logger.warning("No data returned for %s", symbol)
+                    dead_symbols.tracker.record_no_data(symbol, timeframe)
+                    continue
 
                 if hasattr(bar_list, "df"):
                     df = bar_list.df.copy()
@@ -110,6 +116,7 @@ class AlpacaDataFetcher:
 
                 df = df.sort_index().tail(lookback_bars)
                 result[symbol] = df
+                dead_symbols.tracker.record_success(symbol, timeframe)
                 logger.debug("Fetched %d bars for %s", len(df), symbol)
 
             except Exception as e:
@@ -194,6 +201,8 @@ class AlpacaDataFetcher:
         """
         import time as _time
         from signals.daily_context import build_daily_context
+        if dead_symbols.tracker.is_skipped(symbol):
+            return None                     # deactivated for today: no data for it
         today = pd.Timestamp.now(tz="America/New_York").date()
         cached = self._daily_ctx_cache.get(symbol)
         if cached and cached[0] == today and (cached[1] is not None or _time.time() - cached[2] < 900):
