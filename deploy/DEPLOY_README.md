@@ -462,13 +462,17 @@ held back (`mini-exit delayed: active bullish conviction 0.65, awaiting a confir
 within 20 minutes; any HOLD/BUY in between cancels it. Not delayed: stops and targets (separate monitor and broker orders), news-triggered sales,
 holdings already down 3 % or more, symbols without a bullish thesis. `SELL_CONFIRM_CONVICTION=0` switches it off.
 
-## Buy guard: volume and hedged rationales
+## Buy guard: stale bars, volume and hedged rationales
 
 Every approved BUY (sweep, mini loop, hot path, news) is refused when
-- the volume behind the price is nearly absent: `volume_ratio_5` (mean of the last 5 one-minute bars / 20-bar average) below
-  `MIN_VOLUME_RATIO_BUY` (0.10) or, for news-triggered buys, `MIN_VOLUME_RATIO_NEWS_HOT` (0.05); the single-bar `volume_ratio` is used
-  only when the 5-bar figure is missing (one IEX minute alone is mostly noise); missing data never blocks;
+- the newest bar is older than `MAX_BAR_AGE_MIN_BUY` minutes (60): it is from an earlier session and the price is not current
+  (GNSS 16 Dec was bought on a bar 1030 min old);
+- the volume behind the price is thin: the single-bar `volume_ratio` or the 5-bar `volume_ratio_5` (mean of the last 5 one-minute bars /
+  20-bar average) below `MIN_VOLUME_RATIO_BUY` (0.5) or, for news-triggered buys, `MIN_VOLUME_RATIO_NEWS_HOT` (0.5); both must clear
+  the floor when present;
 - the model's own rationale advises waiting ("wait for confirmation", "better to wait", "hold off", "before entering", ...).
   `BLOCK_HEDGED_BUYS=0` switches that part off.
-Both are logged as WARNING with the value (`BUY blocked: volume_ratio_5 0.040 < 0.10 (hot_bar)`). The 5-bar figure is also shown to the model
-and stored in the order context (`ctx.volume_ratio_5`).
+Missing data never blocks; a threshold of 0 switches its check off. Each block is logged as WARNING
+(`BUY blocked: stale bar: bar_age_min 1030.7 > 60 (news_hot)`) and journalled as a rejected BUY decision with
+`approval_reason = "blocked: <reason> (<source>)"`, so the daily evaluation lists it under blocked buys. Both volume figures and the bar
+age are stored in the order context (`ctx.volume_ratio`, `ctx.volume_ratio_5`, `ctx.bar_age_min`).

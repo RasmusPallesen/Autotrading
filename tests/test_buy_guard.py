@@ -1,4 +1,4 @@
-"""8-10 Dec: buys with almost no volume behind the price (NVO 0.29, CGNT 0.26, AVGO 0.01, SPCX 0.05), and AVGO's own rationale
+"""16 Dec: GNSS bought on a 17-hour-old bar at volume ratio 0.478. 8-10 Dec: buys with almost no volume behind the price (NVO 0.29, CGNT 0.26, AVGO 0.01, SPCX 0.05), and AVGO's own rationale
 said 'volume very low ... suggest wait for intraday confirmation'."""
 import ast
 import logging
@@ -18,38 +18,70 @@ import pytest
 main = pytest.importorskip("main")
 
 
-def decision(vr=None, vr5=None, rationale="breakout on rising volume"):
-    ctx = {k: v for k, v in {"volume_ratio": vr, "volume_ratio_5": vr5}.items() if v is not None}
-    return SimpleNamespace(snapshot=ctx, rationale=rationale)
+def decision(vr=None, vr5=None, rationale="breakout on rising volume", age=None):
+    ctx = {k: v for k, v in {"volume_ratio": vr, "volume_ratio_5": vr5, "bar_age_min": age}.items() if v is not None}
+    return SimpleNamespace(snapshot=ctx, rationale=rationale, confidence=0.8, urgency="HIGH")
 
 
-# ── the requested cases (defaults 0.10 / 0.05) ──────────────────────────────
+class FakeStore:
+    def __init__(self):
+        self.rows = []
 
-def test_avgo_and_spcx_are_blocked_with_the_default_floor(caplog):
+    def log_decision(self, **kw):
+        self.rows.append(kw)
+
+
+# ── stale bar + thin volume (GNSS 16 Dec: bar 1030.7 min old, volume_ratio 0.478) ───────────
+
+def test_gnss_like_signal_is_blocked_and_journalled(caplog):
+    store = FakeStore()
     with caplog.at_level(logging.WARNING):
-        assert main.buy_guard_blocks("AVGO", decision(vr=0.01), "hot_bar") is True
-        assert main.buy_guard_blocks("SPCX", decision(vr=0.05), "watchlist") is True
-    assert "volume_ratio 0.010 < 0.10" in caplog.text and "volume_ratio 0.050 < 0.10" in caplog.text
+        assert main.buy_guard_blocks("GNSS", decision(vr=0.4, age=1031), "news_hot", store) is True
+    assert "bar_age_min 1031.0 > 60" in caplog.text
+    assert len(store.rows) == 1
+    row = store.rows[0]
+    assert row["action"] == "BUY" and row["approved"] is False
+    assert row["approval_reason"].startswith("blocked: stale bar")
 
 
-def test_news_hot_with_0_06_passes():
-    assert main.buy_guard_blocks("XYZ", decision(vr=0.06), "news_hot") is False
-    assert main.buy_guard_blocks("XYZ", decision(vr=0.04), "news_hot") is True
+@pytest.mark.parametrize("source", ["news_hot", "hot_bar", "watchlist", "mini"])
+def test_stale_bar_alone_blocks_every_source(source):
+    assert main.buy_guard_blocks("X", decision(vr=2.0, vr5=2.0, age=61), source) is True
+    assert main.buy_guard_blocks("X", decision(vr=2.0, vr5=2.0, age=60), source) is False
+
+
+@pytest.mark.parametrize("source", ["news_hot", "hot_bar", "watchlist", "mini"])
+def test_volume_below_half_blocks_every_source(source):
+    store = FakeStore()
+    assert main.buy_guard_blocks("X", decision(vr=0.478, age=1.0), source, store) is True
+    assert "low volume: volume_ratio 0.478 < 0.50" in store.rows[0]["approval_reason"]
+    assert main.buy_guard_blocks("X", decision(vr=0.5, age=1.0), source) is False
+
+
+def test_both_volume_measures_must_clear_the_floor():
+    assert main.buy_guard_blocks("X", decision(vr=0.3, vr5=0.9), "watchlist") is True     # ctx volume_ratio is what the evaluation checks
+    assert main.buy_guard_blocks("X", decision(vr=1.5, vr5=0.2), "watchlist") is True     # five quiet minutes
+    assert main.buy_guard_blocks("X", decision(vr=0.0), "hot_bar") is True                # zero volume is not "missing"
 
 
 def test_normal_volume_and_missing_data_pass():
-    assert main.buy_guard_blocks("NVO", decision(vr=0.29), "watchlist") is False      # above the floor
-    assert main.buy_guard_blocks("X", decision(), "watchlist") is False               # no data never blocks
+    store = FakeStore()
+    assert main.buy_guard_blocks("X", decision(vr=1.2, vr5=0.8, age=2.0), "watchlist", store) is False
+    assert main.buy_guard_blocks("X", decision(), "watchlist", store) is False            # no data never blocks
+    assert store.rows == []
 
 
-def test_the_five_bar_ratio_is_preferred_over_one_noisy_bar():
-    assert main.buy_guard_blocks("X", decision(vr=0.01, vr5=0.6), "watchlist") is False   # one empty IEX minute
-    assert main.buy_guard_blocks("X", decision(vr=1.5, vr5=0.05), "watchlist") is True    # five quiet minutes
-
-
-def test_floors_are_configurable(monkeypatch):
+def test_thresholds_are_configurable(monkeypatch):
     monkeypatch.setattr(main.config, "MIN_VOLUME_RATIO_BUY", 0.0)
-    assert main.buy_guard_blocks("AVGO", decision(vr=0.01), "hot_bar") is False
+    monkeypatch.setattr(main.config, "MAX_BAR_AGE_MIN_BUY", 0.0)
+    assert main.buy_guard_blocks("X", decision(vr=0.01, age=1031), "hot_bar") is False
+
+
+def test_a_failing_journal_never_breaks_the_guard():
+    class Broken:
+        def log_decision(self, **kw):
+            raise RuntimeError("db down")
+    assert main.buy_guard_blocks("X", decision(vr=0.1), "hot_bar", Broken()) is True
 
 
 # ── a BUY whose own rationale says wait ──────────────────────────────────────
@@ -94,9 +126,16 @@ def test_snapshot_carries_the_five_bar_ratio_into_the_order_context():
     assert snapshot_facts(snap)["volume_ratio_5"] == pytest.approx(round(100.0 / snap.volume_sma_20, 3))
 
 
+def test_snapshot_keeps_a_zero_volume_ratio():
+    from agent.decision_engine import snapshot_facts
+    assert snapshot_facts(SimpleNamespace(volume_ratio=0.0, last_bar_age_min=1030.7)) == {"volume_ratio": 0.0, "bar_age_min": 1030.7}
+
+
 def test_every_buy_path_uses_the_guard():
     tree = ast.parse((Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8"))
     for name in ("run_loop", "run_mini_loop", "_drain_hot_queue", "_drain_news_signals"):
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
         calls = {c.func.id for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
         assert "buy_guard_blocks" in calls, name
+        guard = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "buy_guard_blocks"]
+        assert all(len(c.args) == 4 for c in guard), f"{name} must pass the store so blocks are journalled"
