@@ -70,6 +70,8 @@ def _parse_alpaca_error(exc: Exception) -> Optional[ExecutionError]:
 class AlpacaExecutor:
     """Executes trades via the Alpaca Trading API."""
 
+    last_skip_reason: Optional[str] = None   # why the last buy() returned None (read by main.py for the order journal)
+
     def __init__(self, config):
         try:
             from alpaca.trading.client import TradingClient
@@ -129,10 +131,15 @@ class AlpacaExecutor:
         so this submits a plain whole-share limit order. Protection for these
         entries is handled software-side by the stop-monitor in main.py.
         """
+        self.last_skip_reason = None
         try:
             if extended_hours and limit_price:
                 qty = math.floor(notional / limit_price)  # whole shares only — fractional not allowed in extended hours
                 if qty <= 0:
+                    self.last_skip_reason = (
+                        f"extended hours: one share (${limit_price:.2f}) costs more than the position "
+                        f"(${notional:.2f}) (whole shares only outside the regular session)"
+                    )
                     logger.warning("BUY %s skipped — computed qty=0 at limit_price=%.2f (notional=%.2f)", symbol, limit_price, notional)
                     return None
                 order_req = self._LimitOrderRequest(
@@ -167,6 +174,7 @@ class AlpacaExecutor:
                         )
                         order = self.client.submit_order(order_req)
                         return self._buy_result(symbol, notional, stop_loss_price, take_profit_price, order, fractional=True)
+                    self.last_skip_reason = f"bracket qty=0 at ${ref_price:.2f} (notional ${notional:.2f}), not fractionable"
                     logger.warning(
                         "BUY %s skipped — bracket qty=0 at price=$%.2f (notional=$%.2f); "
                         "account too small for one share%s.", symbol, ref_price, notional,
@@ -230,8 +238,17 @@ class AlpacaExecutor:
                         symbol, error.code, error.message,
                     )
                 return error
+            self.last_skip_reason = f"submit failed: {e}"
             logger.error("Failed to place BUY for %s: %s", symbol, e)
             return None
+
+    def get_order_status(self, order_id: str) -> Optional[str]:
+        """Alpaca's current status for an order ('new', 'accepted', 'filled', 'canceled', ...), None if unknown."""
+        order = self.client.get_order_by_id(order_id)
+        status = getattr(order, "status", None)
+        if status is None:
+            return None
+        return str(getattr(status, "value", status)).lower()
 
     def sell(
         self,
