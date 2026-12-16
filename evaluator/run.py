@@ -114,9 +114,15 @@ def build_report(day: date, fills: List[dict], executions: Dict[str, dict], deci
     bought_symbols = {b["symbol"] for b in buys}
     approved: Dict[str, List[dict]] = {}
     blocked: Dict[tuple, dict] = {}
+    not_executed_reason: Dict[str, str] = {}
     for d in decisions:
         if d["action"] != "BUY":
             continue
+        reason = d["approval_reason"] or ""
+        if not d["approved"] and reason.startswith(("not executed:", "blocked:")):
+            not_executed_reason[d["symbol"]] = reason      # the agent's own explanation (latest wins)
+        if not d["approved"] and reason.startswith("not executed:"):
+            continue                                       # shown with the unexecuted approval, not as a blocked buy
         if d["approved"]:
             approved.setdefault(d["symbol"], []).append(d)
         else:
@@ -124,7 +130,8 @@ def build_report(day: date, fills: List[dict], executions: Dict[str, dict], deci
             b = blocked.setdefault(key, {"symbol": d["symbol"], "reason": key[1], "count": 0, "max_conf": 0.0})
             b["count"] += 1
             b["max_conf"] = max(b["max_conf"], float(d["confidence"] or 0))
-    unexecuted = [{"symbol": s, "count": len(ds), "first": _et_hm(ds[0]["ts"]), "last": _et_hm(ds[-1]["ts"])}
+    unexecuted = [{"symbol": s, "count": len(ds), "first": _et_hm(ds[0]["ts"]), "last": _et_hm(ds[-1]["ts"]),
+                   "reason": not_executed_reason.get(s)}
                   for s, ds in sorted(approved.items()) if s not in bought_symbols and s not in {p["symbol"] for p in positions}]
     blocked_list = sorted(blocked.values(), key=lambda b: -b["count"])[:12]
     for b in blocked_list:

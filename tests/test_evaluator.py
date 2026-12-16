@@ -169,10 +169,23 @@ def test_report_assembly():
     buys = [t for t in r["trades"] if t["side"] == "BUY"]
     assert {b["symbol"] for b in buys} == {"X", "Y"} and buys[0]["source"] == "news_hot" and buys[0]["confidence"] == 0.8
     assert r["summary"]["realized_usd"] == pytest.approx(1.0) and r["summary"]["equity_return"] == 0.012
-    assert r["missed"]["unexecuted_approvals"] == [{"symbol": "U", "count": 2, "first": "10:00", "last": "15:00"}]
+    assert r["missed"]["unexecuted_approvals"] == [{"symbol": "U", "count": 2, "first": "10:00", "last": "15:00", "reason": None}]
     assert r["missed"]["blocked_buys"][0]["symbol"] == "B" and r["missed"]["blocked_buys"][0]["day_return"] == pytest.approx(0.10)
     assert {f["code"] for f in r["flags"]} >= {"approved_not_executed"}
     json.dumps(r, default=str)
+
+
+def test_unexecuted_approval_carries_the_agents_reason():
+    """16 Dec: approved pre-market BUYs ended without an order; the order tracker journals why."""
+    fills = []
+    decisions = [decision("LLY", "BUY", 1, at(9, 2)),
+                 decision("LLY", "BUY", 0, at(9, 3), reason="not executed: watchdog: no order 61s after risk approval (watchlist)")]
+    r = run.build_report(DAY, fills, {}, decisions, [], FakeBars(), [], {"trading": {"warnings": []}}, 0.0, [])
+    u = r["missed"]["unexecuted_approvals"][0]
+    assert u["symbol"] == "LLY" and u["reason"].startswith("not executed: watchdog")
+    assert r["missed"]["blocked_buys"] == []           # not double-counted as a blocked buy
+    flag = next(f for f in r["flags"] if f["code"] == "approved_not_executed")
+    assert "watchdog: no order" in flag["evidence"][0]
 
 
 # ── analysis ─────────────────────────────────────────────────────────────────

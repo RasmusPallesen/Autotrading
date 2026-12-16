@@ -16,6 +16,7 @@ import config
 from agent.decision_engine import AIDecisionEngine
 from data.alpaca_fetcher import AlpacaDataFetcher
 from execution.alpaca_executor import AlpacaExecutor
+from execution.order_tracker import ApprovalTracker, start_watchdog
 from risk.risk_manager import RiskManager
 from signals.technical import compute_signals
 from storage.trade_store import TradeStore
@@ -125,6 +126,56 @@ def buy_guard_blocks(symbol: str, decision, source: str, store=None) -> bool:
         except Exception as exc:
             logger.debug("[%s] could not journal blocked BUY: %s", symbol, exc)
     return True
+
+
+# ── approved BUY → order tracking (risk_approved → order_submitted → order_confirmed) ──────────────
+# Every BUY the risk manager approves is registered here; every way it can end without an order says
+# why (WARNING + journal), and the watchdog thread (start_watchdog in main) logs an ERROR for any
+# approval that has no order 60 s later. 16 Dec: five pre-market approvals vanished silently.
+_tracker = ApprovalTracker()
+
+
+def track_approved(symbol: str, source: str, notional) -> None:
+    _tracker.approved(symbol, source, notional)
+
+
+def track_not_executed(symbol: str, reason: str, journal: bool = True) -> None:
+    """An approved BUY was stopped by a known check. journal=False when the check journals itself (buy guard)."""
+    _tracker.not_executed(symbol, reason, journal=journal)
+
+
+def submit_tracked_buy(executor, symbol: str, notional, stop_loss_price, take_profit_price,
+                       extended_hours: bool, limit_price, current_price):
+    """executor.buy() for an approved BUY, recording order_submitted or why there is no order."""
+    result = executor.buy(
+        symbol=symbol, notional=notional,
+        stop_loss_price=stop_loss_price, take_profit_price=take_profit_price,
+        extended_hours=extended_hours, limit_price=limit_price, current_price=current_price,
+    )
+    if isinstance(result, dict) and result.get("order_id"):
+        _tracker.submitted(symbol, result["order_id"])
+    elif result is not None and hasattr(result, "is_pdt"):
+        _tracker.not_executed(symbol, f"Alpaca refused the order (code={getattr(result, 'code', '?')}): "
+                                      f"{getattr(result, 'message', result)}")
+    else:
+        _tracker.not_executed(symbol, getattr(executor, "last_skip_reason", None)
+                              or f"executor returned no order ({result!r})")
+    return result
+
+
+def flush_order_journal(store) -> int:
+    """Write the tracker's 'not executed' outcomes to the decisions journal (main thread only)."""
+    rows = _tracker.drain_journal()
+    for row in rows:
+        try:
+            store.log_decision(
+                symbol=row["symbol"], action="BUY", confidence=None, rationale=None, urgency=None,
+                approved=False, approval_reason=f"not executed: {row['reason']} ({row['source']})"[:500],
+                notional=None,
+            )
+        except Exception as exc:
+            logger.warning("[%s] could not journal unexecuted BUY: %s", row["symbol"], exc)
+    return len(rows)
 
 
 def sell_filled(result) -> bool:
@@ -480,6 +531,21 @@ def model_sell_too_early(symbol: str, position: dict, store, source: str = "mode
 # Do not buy what has already run up today (the model was told to be careful but still wrote
 # "+10.8% daily move supports continuation"). News-driven buys keep their own, wider limit.
 CHASE_LIMIT = 0.08   # 8% above the previous close
+
+
+def session_fractionable_checker(executor):
+    """Fractionable check for the risk manager and the pre-Claude filters that knows the session.
+
+    Outside the regular session the executor sends whole-share limit orders only, so nothing is
+    fractionable then. Before this, the risk manager approved pre-market BUYs whose one share cost
+    more than the position (16 Dec 09:02/09:19 ET: CRSP, LLY, LMT, QCOM, RYTM at ~$17; 11 Dec: KTOS,
+    TSM), the executor computed qty=0 and no order followed: the evaluation's approved_not_executed.
+    Now such a BUY is refused by the risk manager's existing whole-share rule, with its reason."""
+    def check(symbol: str) -> bool:
+        if is_extended_hours():
+            return False
+        return bool(executor.is_fractionable(symbol))
+    return check
 
 
 def chase_blocked(symbol: str, data_fetcher, limit: float = None) -> bool:
@@ -1709,10 +1775,15 @@ def run_loop(
         if not verdict.approved:
             logger.info("[%s] BLOCKED -- %s", decision.symbol, verdict.reason)
             continue
+        _is_buy = decision.action == "BUY"
+        if _is_buy:
+            track_approved(decision.symbol, _src, verdict.adjusted_notional)
 
         current_price = data_fetcher.get_latest_price(decision.symbol)
         if not current_price:
             logger.warning("[%s] Could not fetch latest price, skipping.", decision.symbol)
+            if _is_buy:
+                track_not_executed(decision.symbol, "no latest price from Alpaca")
             continue
 
         stop_loss, take_profit = risk.compute_stop_and_target(current_price, decision, atr=_atr)
@@ -1726,25 +1797,27 @@ def run_loop(
                     "[%s] BUY skipped -- PDT block active this session",
                     decision.symbol,
                 )
+                track_not_executed(decision.symbol, "PDT block active this session")
                 continue
 
             # Anti-churn: don't re-buy a symbol we just stopped out of.
             if buy_blocked_by_cooldown(decision.symbol, executor, "[SWEEP]"):
+                track_not_executed(decision.symbol, "re-entry cooldown after a recent sale")
                 continue
 
             if chase_blocked(decision.symbol, data_fetcher):
+                track_not_executed(decision.symbol, "chase guard (already up too much today)")
                 continue
             if rationale_blocks_buy(decision.symbol, decision):
+                track_not_executed(decision.symbol, "rationale contradicts snapshot (RATIONALE_CHECK=block)")
                 continue
             if buy_guard_blocks(decision.symbol, decision, _src, store):
+                track_not_executed(decision.symbol, "buy guard", journal=False)
                 continue
 
             _ext = is_extended_hours()
-            result = executor.buy(
-                symbol=decision.symbol,
-                notional=notional,
-                stop_loss_price=stop_loss,
-                take_profit_price=take_profit,
+            result = submit_tracked_buy(
+                executor, decision.symbol, notional, stop_loss, take_profit,
                 extended_hours=_ext,
                 limit_price=current_price if _ext else None,
                 current_price=current_price,
@@ -1970,6 +2043,8 @@ def run_mini_loop(
         if not verdict.approved:
             logger.info("[MINI] %s %s blocked: %s", symbol, decision.action, verdict.reason)
             continue
+        if decision.action == "BUY" and symbol not in positions_map:
+            track_approved(symbol, "mini", verdict.adjusted_notional)
 
         price = data_fetcher.get_latest_price(symbol)
         _ext = is_extended_hours()
@@ -1996,13 +2071,19 @@ def run_mini_loop(
                 logger.warning("[MINI] SELL %s not placed: %s", symbol, result)
         elif decision.action == "BUY" and symbol not in positions_map:
             if chase_blocked(symbol, data_fetcher):
+                track_not_executed(symbol, "chase guard (already up too much today)")
                 continue
             if rationale_blocks_buy(symbol, decision):
+                track_not_executed(symbol, "rationale contradicts snapshot (RATIONALE_CHECK=block)")
                 continue
             if buy_guard_blocks(symbol, decision, "mini", store):
+                track_not_executed(symbol, "buy guard", journal=False)
+                continue
+            if not price:
+                track_not_executed(symbol, "no latest price from Alpaca")
                 continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
-            result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
+            result = submit_tracked_buy(executor, symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
             if isinstance(result, dict) and result.get("order_id"):
                 store.log_execution(
                     order_id=result.get("order_id", ""),
@@ -2184,17 +2265,25 @@ def _drain_hot_queue(
                 current_price=snapshot.current_price if snapshot else None,
             )
             if verdict.approved:
+                if decision.action == "BUY" and symbol not in positions_map:
+                    track_approved(symbol, "hot_bar", verdict.adjusted_notional)
                 price = data_fetcher.get_latest_price(symbol)
                 _ext = is_extended_hours()
                 if decision.action == "BUY" and symbol not in positions_map:
                     if chase_blocked(symbol, data_fetcher):
+                        track_not_executed(symbol, "chase guard (already up too much today)")
                         continue
                     if rationale_blocks_buy(symbol, decision):
+                        track_not_executed(symbol, "rationale contradicts snapshot (RATIONALE_CHECK=block)")
                         continue
                     if buy_guard_blocks(symbol, decision, "hot_bar", store):
+                        track_not_executed(symbol, "buy guard", journal=False)
+                        continue
+                    if not price:
+                        track_not_executed(symbol, "no latest price from Alpaca")
                         continue
                     stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
-                    result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
+                    result = submit_tracked_buy(executor, symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
                     if isinstance(result, dict) and result.get("order_id"):
                         store.log_execution(
                             order_id=result.get("order_id", ""),
@@ -2398,14 +2487,18 @@ def _drain_news_signals(
         if not verdict.approved:
             logger.info("[NEWS HOT] %s blocked: %s", symbol, verdict.reason)
             continue
+        if decision.action == "BUY" and symbol not in positions_map:
+            track_approved(symbol, "news_hot", verdict.adjusted_notional)
 
         price = data_fetcher.get_latest_price(symbol)
         _ext = is_extended_hours()
 
         if decision.action == "BUY" and symbol not in positions_map:
             if executor.is_pdt_blocked:
+                track_not_executed(symbol, "PDT block active this session")
                 continue
             if buy_blocked_by_cooldown(symbol, executor, "[NEWS HOT]"):
+                track_not_executed(symbol, "re-entry cooldown after a recent sale")
                 continue
             # Chase guard — skip if the stock has already run up too far today.
             try:
@@ -2417,14 +2510,20 @@ def _drain_news_signals(
                     "[NEWS HOT] %s BUY skipped — already +%.0f%% on the day (chase guard, limit %.0f%%)",
                     symbol, day_move * 100, NEWS_CHASE_LIMIT * 100,
                 )
+                track_not_executed(symbol, f"chase guard (+{day_move * 100:.0f}% on the day)")
                 continue
             if rationale_blocks_buy(symbol, decision):
+                track_not_executed(symbol, "rationale contradicts snapshot (RATIONALE_CHECK=block)")
                 continue
             if buy_guard_blocks(symbol, decision, "news_hot", store):
+                track_not_executed(symbol, "buy guard", journal=False)
+                continue
+            if not price:
+                track_not_executed(symbol, "no latest price from Alpaca")
                 continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
-            result = executor.buy(
-                symbol, verdict.adjusted_notional, stop, target,
+            result = submit_tracked_buy(
+                executor, symbol, verdict.adjusted_notional, stop, target,
                 extended_hours=_ext, limit_price=price if _ext else None,
                 current_price=price,
             )
@@ -2622,8 +2721,10 @@ def main():
     from common.token_budget import TokenBudget, trade_store_counter
     _budget = TokenBudget(trade_store_counter(store, "trading"))
     logger.info("Trading LLM budget: %s tokens/day (TRADING_DAILY_TOKEN_BUDGET); conserve from 70%%", f"{_budget.budget:,}")
-    _fractional_checker = executor.is_fractionable
-    risk.set_fractionable_checker(executor.is_fractionable)
+    _fractional_checker = session_fractionable_checker(executor)
+    _tracker.status_lookup = executor.get_order_status
+    start_watchdog(_tracker)
+    risk.set_fractionable_checker(_fractional_checker)
     if config.risk.allow_fractional:
         logger.info("Fractional buys: ON (regular hours, fractionable symbols only; software-monitored stops)")
     ai_engine.set_regime_provider(lambda: _regime_cache[:2])
@@ -2802,6 +2903,8 @@ def main():
 
         else:
             logger.info("Market closed -- agent paused (sessions in US/Eastern: pre-market 04:00-09:30, regular 09:30-16:00, post-market 16:00-20:00)")
+
+        flush_order_journal(store)
 
         if running:
             time.sleep(5)

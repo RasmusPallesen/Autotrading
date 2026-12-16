@@ -165,7 +165,9 @@ def compute_flags(buys: List[dict], sells: List[dict], unexecuted: List[dict],
     if unexecuted:
         add("approved_not_executed", "high", "execution",
             f"{len(unexecuted)} BUY decision(s) were approved by the risk manager but never became an order.",
-            [f"{u['symbol']}: {u['count']} approved, first {u['first']} ET, last {u['last']} ET" for u in unexecuted[:8]])
+            [f"{u['symbol']}: {u['count']} approved, first {u['first']} ET, last {u['last']} ET"
+             + (f" - {u['reason']}" if u.get("reason") else " - no reason journalled")
+             for u in unexecuted[:8]])
 
     quick = [s for s in sells if s.get("hold_minutes") is not None and s["hold_minutes"] <= 60]
     if quick:
