@@ -84,25 +84,47 @@ _WAIT_RE = __import__("re").compile(
     r"not yet|needs? (?:intraday |further |more )?confirmation|before entering)\b", __import__("re").I)
 
 
-def buy_guard_blocks(symbol: str, decision, source: str) -> bool:
-    """Hard checks on a BUY the model has made and the risk manager approved:
-    1. the volume behind the price must not be (nearly) absent (AVGO 10 Dec: volume ratio 0.01);
-    2. the rationale must not itself advise waiting ("volume very low ... suggest wait for intraday confirmation").
+def buy_guard_reason(decision, source: str) -> Optional[str]:
+    """Why a BUY must not be executed despite model and risk-manager approval, or None. Hard pre-trade checks:
+    1. the newest bar must be from this session (GNSS 16 Dec: bought on a bar 1030 min old, price not current);
+    2. the volume behind the price must not be thin (GNSS 0.478, BEAM 0.281, KTOS 0.405; AVGO 0.01 on 10 Dec);
+    3. the rationale must not itself advise waiting ("volume very low ... suggest wait for intraday confirmation").
     Missing data never blocks."""
     ctx = getattr(decision, "snapshot", None) or {}
-    vr = ctx.get("volume_ratio_5")
-    label = "volume_ratio_5"
-    if vr is None:
-        vr, label = ctx.get("volume_ratio"), "volume_ratio"
+    age = ctx.get("bar_age_min")
+    if age is not None and config.MAX_BAR_AGE_MIN_BUY > 0 and float(age) > config.MAX_BAR_AGE_MIN_BUY:
+        return f"stale bar: bar_age_min {float(age):.1f} > {config.MAX_BAR_AGE_MIN_BUY:.0f}"
     floor = config.MIN_VOLUME_RATIO_NEWS_HOT if source == "news_hot" else config.MIN_VOLUME_RATIO_BUY
-    if vr is not None and floor > 0 and float(vr) < floor:
-        logger.warning("[%s] BUY blocked: %s %.3f < %.2f (%s)", symbol, label, float(vr), floor, source)
-        return True
+    if floor > 0:
+        for label in ("volume_ratio", "volume_ratio_5"):
+            vr = ctx.get(label)
+            if vr is not None and float(vr) < floor:
+                return f"low volume: {label} {float(vr):.3f} < {floor:.2f}"
     m = _WAIT_RE.search(getattr(decision, "rationale", "") or "")
     if m and _os.getenv("BLOCK_HEDGED_BUYS", "1") != "0":
-        logger.warning("[%s] BUY blocked: the rationale itself advises waiting ('%s')", symbol, m.group(0))
-        return True
-    return False
+        return f"the rationale itself advises waiting ('{m.group(0)}')"
+    return None
+
+
+def buy_guard_blocks(symbol: str, decision, source: str, store=None) -> bool:
+    """True when buy_guard_reason blocks this BUY. The block is logged, and journalled as a rejected BUY decision
+    ('blocked: <reason>') so the daily evaluation lists it under blocked buys."""
+    why = buy_guard_reason(decision, source)
+    if not why:
+        return False
+    logger.warning("[%s] BUY blocked: %s (%s)", symbol, why, source)
+    if store is not None:
+        try:
+            store.log_decision(
+                symbol=symbol, action="BUY",
+                confidence=getattr(decision, "confidence", None),
+                rationale=getattr(decision, "rationale", None),
+                urgency=getattr(decision, "urgency", None),
+                approved=False, approval_reason=f"blocked: {why} ({source})", notional=None,
+            )
+        except Exception as exc:
+            logger.debug("[%s] could not journal blocked BUY: %s", symbol, exc)
+    return True
 
 
 def sell_filled(result) -> bool:
@@ -1714,7 +1736,7 @@ def run_loop(
                 continue
             if rationale_blocks_buy(decision.symbol, decision):
                 continue
-            if buy_guard_blocks(decision.symbol, decision, _src):
+            if buy_guard_blocks(decision.symbol, decision, _src, store):
                 continue
 
             _ext = is_extended_hours()
@@ -1977,7 +1999,7 @@ def run_mini_loop(
                 continue
             if rationale_blocks_buy(symbol, decision):
                 continue
-            if buy_guard_blocks(symbol, decision, "mini"):
+            if buy_guard_blocks(symbol, decision, "mini", store):
                 continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
@@ -2169,7 +2191,7 @@ def _drain_hot_queue(
                         continue
                     if rationale_blocks_buy(symbol, decision):
                         continue
-                    if buy_guard_blocks(symbol, decision, "hot_bar"):
+                    if buy_guard_blocks(symbol, decision, "hot_bar", store):
                         continue
                     stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
                     result = executor.buy(symbol, verdict.adjusted_notional, stop, target, extended_hours=_ext, limit_price=price if _ext else None, current_price=price)
@@ -2398,7 +2420,7 @@ def _drain_news_signals(
                 continue
             if rationale_blocks_buy(symbol, decision):
                 continue
-            if buy_guard_blocks(symbol, decision, "news_hot"):
+            if buy_guard_blocks(symbol, decision, "news_hot", store):
                 continue
             stop, target = risk.compute_stop_and_target(price, decision, atr=_atr)
             result = executor.buy(

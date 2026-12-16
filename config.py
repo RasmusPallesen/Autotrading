@@ -109,9 +109,12 @@ anthropic = AnthropicConfig()
 risk     = RiskConfig()
 watchlist = WatchlistConfig()
 
-# BUY is refused when the volume behind the price is (nearly) absent. Measured on the last 5 one-minute bars against the
-# 20-bar average when available (one IEX minute alone is mostly noise), else on the last bar. News-triggered buys may
-# come before volume arrives, hence the lower floor. Set to 0 to switch off.
-MIN_VOLUME_RATIO_BUY = float(os.getenv("MIN_VOLUME_RATIO_BUY", "0.10"))
-MIN_VOLUME_RATIO_NEWS_HOT = float(os.getenv("MIN_VOLUME_RATIO_NEWS_HOT", "0.05"))
+# BUY is refused when the volume behind the price is thin. Both the last-bar ratio (volume_ratio) and, when available,
+# the 5-bar ratio (volume_ratio_5) must clear the floor. Raised from 0.10/0.05 to 0.5 for every source after repeated
+# losing buys on thin volume (GNSS 0.478 16 Dec, BEAM 0.281 and KTOS 0.405 14 Dec). Set to 0 to switch off.
+MIN_VOLUME_RATIO_BUY = float(os.getenv("MIN_VOLUME_RATIO_BUY", "0.5"))
+MIN_VOLUME_RATIO_NEWS_HOT = float(os.getenv("MIN_VOLUME_RATIO_NEWS_HOT", "0.5"))
+# BUY is refused when the newest bar is older than this (minutes): it is from an earlier session and the price is not
+# current (GNSS 16 Dec: bought on a bar 1030 min old). Set to 0 to switch off.
+MAX_BAR_AGE_MIN_BUY = float(os.getenv("MAX_BAR_AGE_MIN_BUY", "60"))
 agent    = AgentConfig()
