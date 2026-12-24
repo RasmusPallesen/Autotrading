@@ -139,3 +139,71 @@ def test_every_buy_path_uses_the_guard():
         assert "buy_guard_blocks" in calls, name
         guard = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, "id", None) == "buy_guard_blocks"]
         assert all(len(c.args) == 4 for c in guard), f"{name} must pass the store so blocks are journalled"
+
+
+# ── DEGRADED regime: the size is halved on a copy of the decision, which used to lose ctx (every check above passed) ──
+
+def model_buy(ctx, mismatch=None):
+    from agent.decision_engine import TradeDecision
+    d = TradeDecision(symbol="GNSS", action="BUY", confidence=0.8, rationale="breakout on rising volume", sector="GENERAL",
+                      suggested_position_pct=0.10, suggested_stop_loss_pct=0.05, suggested_take_profit_pct=0.15, urgency="HIGH")
+    d.snapshot, d.rationale_mismatch = ctx, mismatch
+    return d
+
+
+def test_a_resized_decision_keeps_what_the_guards_need():
+    """The sweep and the hot path both resize with dataclasses.replace()."""
+    import dataclasses
+    half = dataclasses.replace(model_buy({"volume_ratio": 0.4}, "RSI is wrong"), suggested_position_pct=0.05)
+    assert half.snapshot == {"volume_ratio": 0.4} and half.rationale_mismatch == "RSI is wrong"
+    assert main.buy_guard_blocks("GNSS", half, "watchlist") is True
+
+
+def run_hot_path(monkeypatch, regime, ctx):
+    """One BUY through the real _drain_hot_queue. Returns (orders, executions, journalled blocks, position size risk saw)."""
+    import queue
+    orders, executions, sizes, store = [], [], [], FakeStore()
+    store.log_execution = lambda **kw: executions.append(kw)
+    idx = pd.date_range(end=datetime.now(timezone.utc), periods=40, freq="1min")
+    c = 10 + np.arange(40) * 0.01
+    bars = pd.DataFrame({"open": c, "high": c, "low": c, "close": c, "volume": np.full(40, 1000.0)}, index=idx)
+    stream = SimpleNamespace(hot_queue=queue.Queue(), get_bars_df=lambda s: bars)
+    stream.hot_queue.put(("GNSS", {"timestamp": datetime.now(timezone.utc), "open": 10.0, "close": 10.4}))
+    fetcher = SimpleNamespace(get_account=lambda: {"equity": 200.0, "cash": 100.0, "buying_power": 100.0},
+                              get_positions=lambda: [], get_latest_price=lambda s: 10.4)
+
+    def check(decision, *a, **k):
+        sizes.append(decision.suggested_position_pct)
+        return SimpleNamespace(approved=True, adjusted_notional=20.0, reason="ok")
+
+    risk = SimpleNamespace(check=check, compute_stop_and_target=lambda *a, **k: (9.9, 12.0))
+    executor = SimpleNamespace(buy=lambda **kw: orders.append(kw) or {"order_id": "o-1"})
+    monkeypatch.setattr(main, "_regime_cache", (regime, "test", 0.0))
+    monkeypatch.setattr(main, "_last_evaluated", {})
+    monkeypatch.setattr(main, "_tracker", main.ApprovalTracker())
+    monkeypatch.setattr(main, "_risk_atr", lambda *a, **k: None)
+    monkeypatch.setattr(main, "llm_gate", lambda *a, **k: True)
+    monkeypatch.setattr(main, "buy_is_unfundable", lambda *a, **k: False)
+    monkeypatch.setattr(main, "buy_blocked_by_cooldown", lambda *a, **k: False)
+    monkeypatch.setattr(main, "chase_blocked", lambda *a, **k: False)
+    monkeypatch.setattr(main, "is_extended_hours", lambda: False)
+    main._drain_hot_queue(stream, fetcher, SimpleNamespace(decide=lambda *a, **k: model_buy(ctx)), executor, risk, store, None, None)
+    return orders, executions, store.rows, sizes
+
+
+@pytest.mark.parametrize("regime", ["OK", "DEGRADED"])
+@pytest.mark.parametrize("ctx, reason", [
+    ({"volume_ratio": 2.0, "bar_age_min": 1031.0}, "stale bar"),
+    ({"volume_ratio": 0.4, "bar_age_min": 1.0}, "low volume"),
+])
+def test_hot_path_blocks_bad_buys_in_every_regime(monkeypatch, regime, ctx, reason):
+    orders, executions, blocked, _ = run_hot_path(monkeypatch, regime, ctx)
+    assert orders == [] and executions == []
+    assert len(blocked) == 1 and blocked[0]["approval_reason"].startswith(f"blocked: {reason}")
+
+
+def test_hot_path_still_buys_at_half_size_when_degraded(monkeypatch):
+    ctx = {"volume_ratio": 1.2, "bar_age_min": 1.0}
+    orders, executions, blocked, sizes = run_hot_path(monkeypatch, "DEGRADED", ctx)
+    assert len(orders) == 1 and blocked == [] and sizes == [pytest.approx(0.05)]
+    assert executions[0]["extra"]["ctx"] == ctx                # stored with the order, so the evaluation sees it too
