@@ -90,22 +90,60 @@ _WAIT_RE = __import__("re").compile(
     r"not yet|needs? (?:intraday |further |more )?confirmation|before entering)\b", __import__("re").I)
 
 
-def buy_guard_reason(decision, source: str) -> Optional[str]:
-    """Why a BUY must not be executed despite model and risk-manager approval, or None. Hard pre-trade checks:
+def pre_execution_guard(symbol: str, ctx: Optional[dict], source: str) -> tuple:
+    """(True, "") when a BUY may go on to the risk manager, else (False, reason). Checks only what is already known from
+    the snapshot the model saw, so a BUY that can never be executed is not approved first (BEAM 23 Dec: approved 09:52,
+    then refused on volume_ratio 0.352):
     1. the newest bar must be from this session (GNSS 16 Dec: bought on a bar 1030 min old, price not current);
-    2. the volume behind the price must not be thin (GNSS 0.478, BEAM 0.281, KTOS 0.405; AVGO 0.01 on 10 Dec);
-    3. the rationale must not itself advise waiting ("volume very low ... suggest wait for intraday confirmation").
-    Missing data never blocks."""
-    ctx = getattr(decision, "snapshot", None) or {}
+    2. the volume behind the price must not be thin (GNSS 0.478, BEAM 0.281, KTOS 0.405; AVGO 0.01 on 10 Dec).
+    Thresholds come from config. Missing data never blocks."""
+    ctx = ctx or {}
     age = ctx.get("bar_age_min")
     if age is not None and config.MAX_BAR_AGE_MIN_BUY > 0 and float(age) > config.MAX_BAR_AGE_MIN_BUY:
-        return f"stale bar: bar_age_min {float(age):.1f} > {config.MAX_BAR_AGE_MIN_BUY:.0f}"
+        return False, f"stale bar: bar_age_min {float(age):.1f} > {config.MAX_BAR_AGE_MIN_BUY:.0f}"
     floor = config.MIN_VOLUME_RATIO_NEWS_HOT if source == "news_hot" else config.MIN_VOLUME_RATIO_BUY
     if floor > 0:
         for label in ("volume_ratio", "volume_ratio_5"):
             vr = ctx.get(label)
             if vr is not None and float(vr) < floor:
-                return f"low volume: {label} {float(vr):.3f} < {floor:.2f}"
+                return False, f"low volume: {label} {float(vr):.3f} < {floor:.2f}"
+    return True, ""
+
+
+def pre_execution_skips(symbol: str, decision, source: str, store=None) -> bool:
+    """True when pre_execution_guard stops this BUY. Call BEFORE risk.check() (and before an opportunity sell, so no
+    holding is sold for a BUY that cannot be executed). Journalled like the buy guard's blocks."""
+    ok, why = pre_execution_guard(symbol, getattr(decision, "snapshot", None), source)
+    if ok:
+        return False
+    logger.warning("[%s] BUY SKIP (pre-filter): blocked before the risk manager - %s (%s)", symbol, why, source)
+    _journal_blocked_buy(symbol, decision, why, source, store)
+    return True
+
+
+def _journal_blocked_buy(symbol: str, decision, why: str, source: str, store) -> None:
+    """A rejected BUY decision ('blocked: <reason>'), which the daily evaluation lists under blocked buys."""
+    if store is None:
+        return
+    try:
+        store.log_decision(
+            symbol=symbol, action="BUY",
+            confidence=getattr(decision, "confidence", None),
+            rationale=getattr(decision, "rationale", None),
+            urgency=getattr(decision, "urgency", None),
+            approved=False, approval_reason=f"blocked: {why} ({source})", notional=None,
+        )
+    except Exception as exc:
+        logger.debug("[%s] could not journal blocked BUY: %s", symbol, exc)
+
+
+def buy_guard_reason(symbol: str, decision, source: str) -> Optional[str]:
+    """Why a BUY must not be executed despite model and risk-manager approval, or None. Hard pre-trade checks:
+    1-2. bar age and volume, see pre_execution_guard (already run before the risk manager; repeated as the last line);
+    3. the rationale must not itself advise waiting ("volume very low ... suggest wait for intraday confirmation")."""
+    ok, why = pre_execution_guard(symbol, getattr(decision, "snapshot", None), source)
+    if not ok:
+        return why
     m = _WAIT_RE.search(getattr(decision, "rationale", "") or "")
     if m and _os.getenv("BLOCK_HEDGED_BUYS", "1") != "0":
         return f"the rationale itself advises waiting ('{m.group(0)}')"
@@ -115,21 +153,11 @@ def buy_guard_reason(decision, source: str) -> Optional[str]:
 def buy_guard_blocks(symbol: str, decision, source: str, store=None) -> bool:
     """True when buy_guard_reason blocks this BUY. The block is logged, and journalled as a rejected BUY decision
     ('blocked: <reason>') so the daily evaluation lists it under blocked buys."""
-    why = buy_guard_reason(decision, source)
+    why = buy_guard_reason(symbol, decision, source)
     if not why:
         return False
     logger.warning("[%s] BUY blocked: %s (%s)", symbol, why, source)
-    if store is not None:
-        try:
-            store.log_decision(
-                symbol=symbol, action="BUY",
-                confidence=getattr(decision, "confidence", None),
-                rationale=getattr(decision, "rationale", None),
-                urgency=getattr(decision, "urgency", None),
-                approved=False, approval_reason=f"blocked: {why} ({source})", notional=None,
-            )
-        except Exception as exc:
-            logger.debug("[%s] could not journal blocked BUY: %s", symbol, exc)
+    _journal_blocked_buy(symbol, decision, why, source, store)
     return True
 
 
@@ -1723,6 +1751,9 @@ def run_loop(
                     decision.suggested_position_pct * 100,
                 )
 
+        if decision.action == "BUY" and pre_execution_skips(decision.symbol, decision, _src, store):
+            continue
+
         # ── Opportunity-cost sell ────────────────────────────────────────────
         # Runs BEFORE risk.check() so any freed cash is visible to the risk
         # manager. If a sell executes, positions/positions_map are refreshed
@@ -2039,6 +2070,9 @@ def run_mini_loop(
         _atr = _risk_atr(symbol, data_fetcher) if decision.action == "BUY" else (snapshot.atr_14 if snapshot else None)
         if decision.action == "BUY" and buy_blocked_by_cooldown(symbol, executor, "[MINI]"):
             continue
+        if (decision.action == "BUY" and symbol not in positions_map
+                and pre_execution_skips(symbol, decision, "mini", store)):
+            continue
         verdict = risk.check(
             decision, portfolio, positions,
             min_confidence=config.agent.min_confidence,
@@ -2261,6 +2295,10 @@ def _drain_hot_queue(
                         suggested_position_pct=decision.suggested_position_pct * 0.5,
                     )
 
+            if (decision.action == "BUY" and symbol not in positions_map
+                    and pre_execution_skips(symbol, decision, "hot_bar", store)):
+                continue
+
             # Risk check + execution (same path as normal loop)
             _atr = _risk_atr(symbol, data_fetcher) if decision.action == "BUY" else (snapshot.atr_14 if snapshot else None)
             verdict = risk.check(
@@ -2481,6 +2519,10 @@ def _drain_news_signals(
             symbol, decision.action, decision.confidence * 100,
             getattr(decision, "urgency", "?"),
         )
+
+        if (decision.action == "BUY" and symbol not in positions_map
+                and pre_execution_skips(symbol, decision, "news_hot", store)):
+            continue
 
         _atr = _risk_atr(symbol, data_fetcher) if decision.action == "BUY" else (snapshot.atr_14 if snapshot else None)
         verdict = risk.check(
