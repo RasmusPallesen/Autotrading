@@ -188,6 +188,9 @@ class TradeDecision:
     suggested_stop_loss_pct: float
     suggested_take_profit_pct: float
     urgency: Literal["LOW", "MEDIUM", "HIGH"]
+    # Set by decide(). Real fields, so dataclasses.replace() (halved size in a DEGRADED regime) keeps them for the buy guards.
+    snapshot: Optional[dict] = None
+    rationale_mismatch: Optional[str] = None
 
     @classmethod
     def hold(cls, symbol: str, reason: str = "Insufficient confidence") -> "TradeDecision":
