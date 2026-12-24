@@ -175,6 +175,28 @@ def test_report_assembly():
     json.dumps(r, default=str)
 
 
+def test_buy_is_judged_by_the_rationale_stored_with_its_own_order():
+    """INTC 22 Dec: a news_hot order at 15:52 was compared with the rationale of a blocked 14:51 decision and wrongly flagged."""
+    old = {**decision("X", "BUY", 1, at(9, 0)), "rationale": "RSI 35.2 (oversold)"}
+    extra = {"source": "news_hot", "ctx": {"rsi": 48.2}, "rationale": "RSI 48.2 neutral", "confidence": 0.71, "urgency": "HIGH"}
+
+    def buy(extra):
+        r = run.build_report(DAY, [fill("b1", "X", "BUY", 2, 10.0, at(10))], {"b1": {"extra": extra}}, [old], [], FakeBars(), [],
+                             {"trading": {"warnings": []}}, 0.0, [])
+        return next(t for t in r["trades"] if t["side"] == "BUY")
+
+    b = buy(extra)
+    assert b["rationale"] == "RSI 48.2 neutral" and b["confidence"] == 0.71 and "rationale_mismatch" not in b
+    assert buy({"source": "watchlist", "ctx": {"rsi": 48.2}})["rationale_mismatch"]      # orders without a stored rationale: as before
+
+
+def test_buy_rejected_by_the_decision_engine_is_listed_as_blocked():
+    d = {**decision("TSLA", "HOLD", 1, at(10)), "rationale": "BUY rejected: rationale RSI 25.9 vs snapshot RSI 41.9. Model rationale: x"}
+    r = run.build_report(DAY, [], {}, [d], [], FakeBars(), [], {"trading": {"warnings": []}}, 0.0, [])
+    b = r["missed"]["blocked_buys"][0]
+    assert b["symbol"] == "TSLA" and b["reason"].startswith("blocked: rationale RSI 25.9") and not r["missed"]["unexecuted_approvals"]
+
+
 def test_unexecuted_approval_carries_the_agents_reason():
     """16 Dec: approved pre-market BUYs ended without an order; the order tracker journals why."""
     fills = []

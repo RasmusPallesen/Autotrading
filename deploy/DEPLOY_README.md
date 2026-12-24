@@ -445,6 +445,12 @@ Every BUY now stores `ctx` (price, running VWAP, `vs_vwap`, RSI, volume ratio, b
 The daily evaluation uses the stored `ctx` (`vs_vwap_at_decision`) and flags `rationale_vs_context`; its `vs_day_vwap` is the entry against the whole day's VWAP at the
 close and is not what the model saw. Turn on `block` only when the evaluations show real mismatches.
 
+Independently of `log`/`block`, a BUY whose rationale quotes an RSI more than `RSI_REJECT_POINTS` (15) from the snapshot is turned into a HOLD when
+its confidence (after the sector boost) is below `RSI_REJECT_BELOW_CONFIDENCE` (0.75); at or above it the BUY goes through and is only flagged.
+Logged as `BUY rejected, REASON: ...` / `BUY allowed despite wrong RSI: ...`; rejected sweep BUYs are listed under blocked buys in the evaluation.
+`RSI_REJECT_POINTS=0` or `RATIONALE_CHECK=off` switches it off. The order also stores the model's own rationale and confidence, so the evaluation
+no longer compares a hot-path order with an older journalled rationale.
+
 ## Research without the model: cache-only cycles
 
 When the research budget is used up (until midnight ET) or the CLI is paused during the session, the deep cycle still runs (scanners, filings,
