@@ -141,6 +141,38 @@ def test_every_buy_path_uses_the_guard():
         assert all(len(c.args) == 4 for c in guard), f"{name} must pass the store so blocks are journalled"
 
 
+def test_every_buy_path_runs_the_pre_filter_before_the_risk_manager():
+    """... and, in the sweep, before a holding can be sold to make room for the BUY."""
+    tree = ast.parse((Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8"))
+    for name in ("run_loop", "run_mini_loop", "_drain_hot_queue", "_drain_news_signals"):
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+        pre = [c for c in calls if getattr(c.func, "id", None) == "pre_execution_skips"]
+        risk = [c.lineno for c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "check"
+                and getattr(c.func.value, "id", None) == "risk"]
+        rotate = [c.lineno for c in calls if getattr(c.func, "id", None) == "execute_opportunity_sell"]
+        assert len(pre) == 1 and len(pre[0].args) == 4, name
+        assert risk and pre[0].lineno < min(risk + rotate), name
+
+
+@pytest.mark.parametrize("source", ["news_hot", "hot_bar", "watchlist", "mini"])
+@pytest.mark.parametrize("ctx, expected", [
+    ({"volume_ratio": 0.352, "bar_age_min": 5}, (False, "low volume: volume_ratio 0.352 < 0.50")),
+    ({"volume_ratio": 2.0, "bar_age_min": 1024.9}, (False, "stale bar: bar_age_min 1024.9 > 60")),
+    ({"volume_ratio": 0.60, "bar_age_min": 5}, (True, "")),
+    ({}, (True, "")),
+    (None, (True, "")),
+])
+def test_pre_execution_guard(source, ctx, expected):
+    assert main.pre_execution_guard("BEAM", ctx, source) == expected
+
+
+def test_pre_execution_guard_reads_the_threshold_of_the_source(monkeypatch):
+    monkeypatch.setattr(main.config, "MIN_VOLUME_RATIO_NEWS_HOT", 0.2)
+    assert main.pre_execution_guard("X", {"volume_ratio": 0.35}, "news_hot")[0] is True
+    assert main.pre_execution_guard("X", {"volume_ratio": 0.35}, "watchlist")[0] is False
+
+
 # ── DEGRADED regime: the size is halved on a copy of the decision, which used to lose ctx (every check above passed) ──
 
 def model_buy(ctx, mismatch=None):
@@ -207,3 +239,20 @@ def test_hot_path_still_buys_at_half_size_when_degraded(monkeypatch):
     orders, executions, blocked, sizes = run_hot_path(monkeypatch, "DEGRADED", ctx)
     assert len(orders) == 1 and blocked == [] and sizes == [pytest.approx(0.05)]
     assert executions[0]["extra"]["ctx"] == ctx                # stored with the order, so the evaluation sees it too
+
+
+@pytest.mark.parametrize("ctx, reason", [
+    ({"volume_ratio": 0.35, "bar_age_min": 5.0}, "blocked: low volume"),
+    ({"volume_ratio": 2.0, "bar_age_min": 1025.0}, "blocked: stale bar"),
+])
+def test_impossible_buys_never_reach_the_risk_manager(monkeypatch, caplog, ctx, reason):
+    with caplog.at_level(logging.WARNING):
+        orders, _, blocked, risk_calls = run_hot_path(monkeypatch, "OK", ctx)
+    assert risk_calls == [] and orders == []
+    assert len(blocked) == 1 and blocked[0]["approved"] is False and blocked[0]["approval_reason"].startswith(reason)
+    assert "BUY SKIP (pre-filter)" in caplog.text
+
+
+def test_a_possible_buy_reaches_the_risk_manager(monkeypatch):
+    orders, _, blocked, risk_calls = run_hot_path(monkeypatch, "OK", {"volume_ratio": 0.60, "bar_age_min": 5.0})
+    assert len(risk_calls) == 1 and len(orders) == 1 and blocked == []
