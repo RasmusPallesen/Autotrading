@@ -42,6 +42,7 @@ def test_rsi_contradiction_and_oversold():
     assert ok is False and "RSI 28" in why and "61.0" in why and "oversold" in why
     assert v("RSI 62.5 with rising volume", {"rsi": 61.0})[0] is True              # inside ±5
     assert v("RSI (14) at 70", {"rsi": 61.0})[0] is False
+    assert v("14-day RSI fine, RSI 14-day neutral", {"rsi": 61.0})[0] is True      # an indicator period, not a reading
     assert v("oversold", {"rsi": 35.0})[0] is True and v("oversold", {"rsi": 40.0})[0] is False
 
 
@@ -78,7 +79,9 @@ def test_snapshot_facts_are_compact_and_computed_from_the_snapshot():
     assert de.snapshot_facts(SimpleNamespace(current_price=10.0, vwap=None, rsi_14=None)) == {"price": 10.0}
 
 
-def test_engine_flags_the_mismatch_without_touching_confidence_or_text(monkeypatch, caplog):
+def engine_decides(rationale, confidence, rsi=None, boost=0.0, sector="GENERAL"):
+    """Run decide() on a stubbed model answer; rsi overrides the snapshot's RSI."""
+    import json
     import numpy as np, pandas as pd
     from datetime import datetime, timezone
     from signals.technical import compute_signals
@@ -88,13 +91,59 @@ def test_engine_flags_the_mismatch_without_touching_confidence_or_text(monkeypat
     e = de.AIDecisionEngine.__new__(de.AIDecisionEngine)
     e._max_position_pct, e._system_prompt, e.model, e.max_tokens = 0.1, "s", "m", 100
     e._politician_provider = e._regime_provider = e._history_provider = e._daily_provider = None
-    text = ('{"action":"BUY","confidence":0.73,"rationale":"price 9.99% below VWAP, RSI 12 oversold","sector":"DRONE",'
-            '"suggested_position_pct":0.1,"suggested_stop_loss_pct":0.05,"suggested_take_profit_pct":0.15,"urgency":"MEDIUM"}')
+    if rsi is not None:
+        snap.rsi_14 = rsi
+    text = json.dumps({"action": "BUY", "confidence": confidence, "rationale": rationale, "sector": sector, "suggested_position_pct": 0.1,
+                       "suggested_stop_loss_pct": 0.05, "suggested_take_profit_pct": 0.15, "urgency": "MEDIUM"})
     e.llm = SimpleNamespace(complete=lambda *a, **k: SimpleNamespace(text=text))
+    return e.decide(snap, {"equity": 170, "cash": 50, "buying_power": 50}, None, boost)
+
+
+def test_engine_flags_the_mismatch_without_touching_confidence_or_text(caplog):
     with caplog.at_level(logging.WARNING):
-        d = e.decide(snap, {"equity": 170, "cash": 50, "buying_power": 50}, None, 0.0)
+        d = engine_decides("price 9.99% below VWAP", 0.73)
     assert d.action == "BUY" and d.confidence == pytest.approx(0.73) and d.rationale.startswith("price 9.99% below VWAP")
     assert d.rationale_mismatch and "rationale_mismatch" in caplog.text and d.snapshot["price"] > 0
+
+
+# ── an RSI more than 15 points off rejects the BUY below 0.75 confidence ─────
+
+TSLA = "Research signal shows RSI 25.9 (extreme oversold) with 2.4x volume; current snapshot RSI 41.9 reflects partial recovery"
+
+
+@pytest.mark.parametrize("rsi", [41.9, 45.0, 56.9])                                  # exact, close, exactly 15.0 apart
+def test_rsi_within_15_points_is_accepted(rsi):
+    d = engine_decides("RSI 41.9 with rising volume", 0.68, rsi=rsi)
+    assert d.action == "BUY" and d.confidence == pytest.approx(0.68)
+
+
+def test_rsi_gap_with_low_confidence_is_rejected(caplog):
+    with caplog.at_level(logging.WARNING):
+        d = engine_decides(TSLA, 0.68, rsi=41.9)                                     # the real TSLA buy of 23 Dec
+    assert d.action == "HOLD" and d.suggested_position_pct == 0 and d.rationale_mismatch
+    assert d.rationale.startswith(de.REJECTED_BUY_PREFIX) and "25.9" in d.rationale and "41.9" in d.rationale
+    assert "BUY rejected, REASON" in caplog.text and "rationale_mismatch" in caplog.text
+
+
+def test_rsi_gap_with_high_confidence_is_allowed_but_flagged(caplog):
+    with caplog.at_level(logging.WARNING):
+        d = engine_decides(TSLA, 0.80, rsi=41.9)
+    assert d.action == "BUY" and d.confidence == pytest.approx(0.80) and d.rationale_mismatch
+    assert "BUY allowed despite wrong RSI" in caplog.text
+
+
+def test_the_confidence_floor_is_inclusive_and_uses_the_boosted_confidence():
+    assert engine_decides(TSLA, 0.75, rsi=41.9).action == "BUY"
+    assert engine_decides(TSLA, 0.70, rsi=41.9, boost=0.05, sector="AI_CHIPS").action == "BUY"
+    assert engine_decides(TSLA, 0.69, rsi=41.9, boost=0.05, sector="AI_CHIPS").action == "HOLD"
+
+
+def test_the_rsi_rejection_can_be_switched_off(monkeypatch):
+    monkeypatch.setattr(de, "RSI_REJECT_POINTS", 0.0)
+    assert engine_decides(TSLA, 0.68, rsi=41.9).action == "BUY"
+    monkeypatch.setattr(de, "RSI_REJECT_POINTS", 15.0)
+    monkeypatch.setattr(de, "RATIONALE_CHECK", "off")
+    assert engine_decides(TSLA, 0.68, rsi=41.9).action == "BUY"
 
 
 def test_main_stores_the_context_and_blocks_only_in_block_mode(monkeypatch):
@@ -103,6 +152,7 @@ def test_main_stores_the_context_and_blocks_only_in_block_mode(monkeypatch):
     d = decision("price 1% below VWAP")
     d.snapshot, d.rationale_mismatch = {"price": 10.0, "vwap": 10.2, "vs_vwap": -0.0196}, "rationale says -1.00% vs VWAP, snapshot has +1.90%"
     extra = main.buy_extra("hot_bar", d)
+    assert extra["rationale"] == "price 1% below VWAP" and extra["confidence"] == 0.73
     assert extra["ctx"]["vs_vwap"] == -0.0196 and extra["rationale_mismatch"] and extra["source"] == "hot_bar"
     monkeypatch.setattr(de, "RATIONALE_CHECK", "log")
     assert main.rationale_blocks_buy("AVAV", d) is False                             # default: observe only

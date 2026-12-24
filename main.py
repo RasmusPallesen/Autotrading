@@ -65,6 +65,11 @@ def buy_extra(source: str, decision, **more) -> dict:
     ctx = getattr(decision, "snapshot", None)
     if ctx:
         extra["ctx"] = ctx
+    # Only the sweep journals its decisions; without this the evaluation pairs a hot-path order with an older rationale.
+    if getattr(decision, "rationale", None):
+        extra["rationale"] = decision.rationale
+        extra["confidence"] = decision.confidence
+        extra["urgency"] = getattr(decision, "urgency", None)
     if getattr(decision, "rationale_mismatch", None):
         extra["rationale_mismatch"] = decision.rationale_mismatch
     return extra

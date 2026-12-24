@@ -85,6 +85,8 @@ def build_report(day: date, fills: List[dict], executions: Dict[str, dict], deci
         ex = executions.get(f["order_id"], {})
         dec = _decision_for(decisions, f["symbol"], "BUY", f["ts"], approved=True)
         extra = ex.get("extra") or {}
+        if extra.get("rationale"):                  # stored with the order: the journal may only hold an older decision
+            dec = {k: extra.get(k) for k in ("confidence", "urgency", "rationale")}
         r.update({"source": extra.get("source"), "stop": ex.get("stop"), "target": ex.get("target")})
         ctx = extra.get("ctx")                      # the numbers the model was shown, stored with the order
         if ctx:
@@ -115,7 +117,11 @@ def build_report(day: date, fills: List[dict], executions: Dict[str, dict], deci
     approved: Dict[str, List[dict]] = {}
     blocked: Dict[tuple, dict] = {}
     not_executed_reason: Dict[str, str] = {}
+    from agent.decision_engine import REJECTED_BUY_PREFIX
     for d in decisions:
+        if d["action"] == "HOLD" and (d["rationale"] or "").startswith(REJECTED_BUY_PREFIX):
+            # journalled as a HOLD by the decision engine, but the model wanted to buy
+            d = {**d, "action": "BUY", "approved": 0, "approval_reason": "blocked: " + d["rationale"][len(REJECTED_BUY_PREFIX):].strip()}
         if d["action"] != "BUY":
             continue
         reason = d["approval_reason"] or ""

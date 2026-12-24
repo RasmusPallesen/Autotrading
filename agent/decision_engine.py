@@ -166,9 +166,15 @@ SECTOR_MAP = {
 # What the model said versus what it was shown. RATIONALE_CHECK: "log" (default: warn and record, never block),
 # "block" (the BUY is not executed) or "off".
 RATIONALE_CHECK = os.getenv("RATIONALE_CHECK", "log").strip().lower()
+REJECTED_BUY_PREFIX = "BUY rejected:"   # starts the rationale of a BUY turned into a HOLD; the evaluation lists these as blocked buys
 VWAP_BAND = 0.002                 # directional claims need at least 0.2% distance from VWAP
 VWAP_PCT_TOLERANCE = 0.005        # a quoted "1.08% below VWAP" must be within 0.5 points of the real figure
 RSI_TOLERANCE = 5.0
+# A BUY argued from an RSI this far from the snapshot (usually an hours-old value quoted from the research signal; TSLA
+# 23 Dec: 25.9 vs 41.9) is rejected below the confidence floor, and only flagged at or above it. Applies in "log" and
+# "block" mode; RSI_REJECT_POINTS=0 or RATIONALE_CHECK=off switches it off.
+RSI_REJECT_POINTS = float(os.getenv("RSI_REJECT_POINTS", "15"))
+RSI_REJECT_BELOW_CONFIDENCE = float(os.getenv("RSI_REJECT_BELOW_CONFIDENCE", "0.75"))
 OVERSOLD_RSI = 40.0
 
 RESEARCH_SUMMARY_CHARS = 600                                  # ~150 tokens: the research summary can be long
@@ -238,7 +244,7 @@ def snapshot_facts(snapshot) -> dict:
 _VWAP_PCT = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(below|under|above|over)\s+(?:the\s+|session\s+|today'?s\s+)*vwap", re.I)
 _VWAP_DIR = re.compile(r"(?<![\w%])(below|under|above|over)\s+(?:the\s+)?vwap\b", re.I)
 _VWAP_SKIP = re.compile(r"(reclaim|recover|cross|break|broke|from|after|was|were|had|tested|test|retest|dip(?:ped)?)\W*(?:\w+\W+){0,3}$", re.I)
-_RSI = re.compile(r"\bRSI(?:\s*\(\d+\))?\s*(?:of|at|is|was|=|:)?\s*(\d{1,3}(?:\.\d+)?)(?!\d)(?!\.\d)(?!\s*[-–]\s*\d)", re.I)
+_RSI = re.compile(r"\bRSI(?:\s*\(\d+\))?\s*(?:of|at|is|was|=|:)?\s*(\d{1,3}(?:\.\d+)?)(?!\d)(?!\.\d)(?!\s*[-–]\s*\d)(?!\s*-?\s*(?:day|period)\b)", re.I)
 _OVERSOLD = re.compile(r"(?<![\w-])oversold", re.I)
 _NEGATION = re.compile(r"(not|no|never|neither|nor|from|was|were|after|vs\.?|than)\W*(?:\w+\W+){0,2}$", re.I)
 
@@ -276,6 +282,16 @@ def validate_rationale_vs_snapshot(rationale: str, snapshot: dict):
             if not _NEGATION.search(text[max(0, m.start() - 25):m.start()]) and not rsi < OVERSOLD_RSI:
                 problems.append(f"rationale says oversold, snapshot RSI is {rsi:.1f}")
     return (not problems), "; ".join(dict.fromkeys(problems))
+
+
+def rationale_rsi_gap(rationale: str, snapshot: dict):
+    """(rsi quoted in the rationale, snapshot rsi) for the quoted value furthest from the snapshot, or None when either is missing.
+    Every quoted value counts, also when the current RSI is quoted next to it: the stale one is still used as the argument."""
+    rsi = snapshot.get("rsi")
+    quoted = [q for q in (float(m.group(1)) for m in _RSI.finditer(rationale or "")) if q <= 100]
+    if rsi is None or not quoted:
+        return None
+    return max(quoted, key=lambda q: abs(q - rsi)), rsi
 
 
 class AIDecisionEngine:
@@ -444,6 +460,7 @@ class AIDecisionEngine:
                 if not ok:
                     decision.rationale_mismatch = why
                     logger.warning("[%s] rationale_mismatch (%s): %s", snapshot.symbol, RATIONALE_CHECK, why)
+                decision = self._reject_on_rsi_gap(decision, snapshot.symbol)
 
             return decision
 
@@ -453,6 +470,25 @@ class AIDecisionEngine:
         except Exception as e:
             logger.error("Unexpected error for %s: %s", snapshot.symbol, e)
             return TradeDecision.hold(snapshot.symbol, f"Error: {e}")
+
+    @staticmethod
+    def _reject_on_rsi_gap(decision: TradeDecision, symbol: str) -> TradeDecision:
+        """The BUY itself, or a HOLD when its rationale quotes an RSI too far from the snapshot and confidence is below the floor.
+        Done here rather than in main's buy guards because the sweep may sell a holding to fund a BUY before those run."""
+        gap = rationale_rsi_gap(decision.rationale, decision.snapshot)
+        if RSI_REJECT_POINTS <= 0 or gap is None or round(abs(gap[0] - gap[1]), 1) <= RSI_REJECT_POINTS:
+            return decision
+        what = f"rationale RSI {gap[0]:g} vs snapshot RSI {gap[1]:.1f} (more than {RSI_REJECT_POINTS:g} points apart)"
+        if decision.confidence >= RSI_REJECT_BELOW_CONFIDENCE:
+            logger.warning("[%s] BUY allowed despite wrong RSI: %s, confidence %.2f >= %.2f",
+                           symbol, what, decision.confidence, RSI_REJECT_BELOW_CONFIDENCE)
+            return decision
+        reason = f"{what}, confidence {decision.confidence:.2f} < {RSI_REJECT_BELOW_CONFIDENCE:.2f}"
+        logger.warning("[%s] BUY rejected, REASON: %s", symbol, reason)
+        hold = TradeDecision.hold(symbol, f"{REJECTED_BUY_PREFIX} {reason}. Model rationale: {decision.rationale}")
+        hold.confidence = decision.confidence
+        hold.snapshot, hold.rationale_mismatch = decision.snapshot, decision.rationale_mismatch
+        return hold
 
     def decide_batch(
         self,
